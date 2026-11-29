@@ -120,7 +120,12 @@ bc250::side::StatusView side_status() {
     bc250::side::StatusView v;
     v.family = static_cast<uint8_t>(g_supervisor.active_family());
     v.connected = g_supervisor.connected() ? 1 : 0;
-    v.battery = bt::battery_percent();
+    const auto battery = g_supervisor.battery();
+    v.battery = battery ? battery->first.percent : bc250::side::kBatteryUnknown;
+    if (battery) {
+        v.power_source = static_cast<uint8_t>(battery->first.source);
+        v.battery_age_s = bc250::side::battery_age_seconds(board::now_ms(), battery->second);
+    }
     v.power = static_cast<uint8_t>(g_power.status());
     v.local_addr = bt::local_address();
     v.slots = bt::slots();
@@ -158,6 +163,13 @@ void drain_bt_events() {
                 break;
             case bt::EventType::overflow:
                 g_supervisor.on_bt_overflow(e.session);
+                break;
+            case bt::EventType::battery:
+                if (e.battery_failed) {
+                    g_supervisor.on_battery_failed(e.session);
+                } else {
+                    g_supervisor.on_battery(e.session, e.battery, board::now_ms());
+                }
                 break;
             case bt::EventType::disconnected:
                 g_supervisor.on_disconnected(e.session);
@@ -215,6 +227,13 @@ void status_poll(btstack_timer_source_t* timer) {
     std::printf("alive t=%lu ms\n", static_cast<unsigned long>(board::now_ms()));
     bt::log_status();
     log_power(" (periodic)");
+    // Dev-only status line: battery level (or unknown) and age in seconds.
+    if (const auto b = g_supervisor.battery()) {
+        std::printf("bat=%u age=%u\n", static_cast<unsigned>(b->first.percent),
+                    static_cast<unsigned>(bc250::side::battery_age_seconds(board::now_ms(), b->second)));
+    } else {
+        std::printf("bat=unknown age=-\n");
+    }
     btstack_run_loop_set_timer(timer, 2000);
     btstack_run_loop_add_timer(timer);
 }

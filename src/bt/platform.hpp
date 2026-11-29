@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 
+#include "core/battery.hpp"
 #include "core/pairing_slots.hpp"
 
 namespace bt {
@@ -17,6 +18,7 @@ enum class EventType : uint8_t {
     ready,         // supported controller accepted; reports follow
     report,        // raw input report, starting at the report ID
     overflow,      // reports were dropped; state derived so far may be stale
+    battery,       // battery level, or a dropped reading, for the session
     disconnected,  // session over; no further events carry this id
 };
 
@@ -27,6 +29,9 @@ struct Event {
     uint32_t session = 0;
     uint8_t len = 0;  // valid bytes of data (report events only)
     std::array<uint8_t, kMaxReport> data{};
+    // battery events: the level, or battery_failed when the reading is lost.
+    bc250::BatteryState battery{};
+    bool battery_failed = false;
 
     std::span<const uint8_t> report() const { return {data.data(), len}; }
 };
@@ -36,7 +41,7 @@ void platform_register();
 
 // Single consumer side of the single-producer event queue filled from the
 // Bluetooth callbacks. Returns false when empty. Lifecycle events
-// (connected/ready/overflow/disconnected) keep a reserve and are not displaced
+// (connected/ready/overflow/battery/disconnected) keep a reserve and are not displaced
 // by report floods; report events are dropped first and announced by an
 // overflow event.
 bool pop_event(Event& out);
@@ -53,10 +58,6 @@ bool send_output(uint32_t session, std::span<const uint8_t> report);
 std::span<const bc250::Slot> slots();
 // This adapter's Bluetooth address (zeros until BTstack is up).
 bc250::BtAddr local_address();
-// Battery of the ready controller as 0-100, or 0xFF when there is none or
-// bluepad32 has no reading (its field is 0 for "not available").
-uint8_t battery_percent();
-
 // Logs the local Bluetooth address and discovery counters.
 void log_status();
 

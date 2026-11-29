@@ -8,8 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
+#include <utility>
 
+#include "core/battery.hpp"
 #include "core/family.hpp"
 #include "xbox/gip_translate.hpp"
 
@@ -39,6 +42,12 @@ public:
     void on_usb_out(std::span<const uint8_t> packet);
     // The GIP interface became ready (true) or went away (false).
     void on_usb_mounted(bool mounted);
+    // A battery level for a session; ignored unless it is the active one.
+    // now_ms stamps the update so the host can be told its age.
+    void on_battery(uint32_t session, BatteryState state, uint32_t now_ms);
+    // The battery reading of the active session is no longer trustworthy
+    // (BatteryPoll decided; see its failure rule).
+    void on_battery_failed(uint32_t session);
     // Retries queued packets. now_ms is unused today; kept for the main loop's
     // uniform tick signature.
     void tick(uint32_t now_ms);
@@ -46,6 +55,10 @@ public:
     // Family of the active session (Family::none when no controller is ready).
     Family active_family() const { return family_; }
     bool connected() const { return active_ != 0; }
+    // Last battery reading of the active session and when it arrived; empty
+    // when none has arrived yet or it was invalidated. A source that merely
+    // went quiet keeps its value, the caller derives the age from the time.
+    std::optional<std::pair<BatteryState, uint32_t>> battery() const { return battery_; }
 
     // True once per pending request; set on connect and on each Guide press.
     bool take_power_request();
@@ -69,6 +82,7 @@ private:
     size_t head_ = 0;
     size_t count_ = 0;
 
+    std::optional<std::pair<BatteryState, uint32_t>> battery_;
     uint32_t active_ = 0;  // 0: no controller
     Family family_ = Family::none;
     bool mounted_ = false;

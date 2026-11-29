@@ -35,32 +35,56 @@ TEST(hello_version_is_clamped_to_32_bytes) {
     CHECK_EQ(out[3], uint8_t{37});
 }
 
-TEST(status_with_no_slots_has_exact_bytes) {
+// The first 11 + 7*n payload bytes are the M1 layout; hosts that ignore
+// trailing bytes must keep seeing exactly these.
+TEST(status_v1_prefix_unchanged) {
     StatusView v{1, 1, 0xff, 3, addr(0x99), {}};
-    CHECK_EQ(encode_status(v),
-             bytes({0xbc, 0x01, 0x82, 11, 1, 1, 0xff, 3, 0xc0, 0xff, 0xee, 0, 0, 0x99, 0}));
-}
+    const auto out = encode_status(v);
+    const auto m1 = bytes({0xbc, 0x01, 0x82, 11 + 3, 1, 1, 0xff, 3, 0xc0, 0xff, 0xee, 0, 0, 0x99, 0});
+    CHECK(out.size() >= m1.size());
+    // Byte 3 (payload length) grows by the trailer; everything else is M1.
+    CHECK_EQ(std::vector<uint8_t>(out.begin() + 4, out.begin() + 4 + 11), std::vector<uint8_t>(m1.begin() + 4, m1.end()));
+    CHECK_EQ(std::vector<uint8_t>(out.begin(), out.begin() + 3), std::vector<uint8_t>(m1.begin(), m1.begin() + 3));
 
-TEST(status_with_four_slots_has_exact_bytes) {
     std::vector<Slot> slots;
     for (uint8_t i = 1; i <= 4; ++i) {
         slots.push_back(Slot{addr(i), Family::xbox_series, 1000u + i});
     }
-    StatusView v{1, 0, 87, 6, addr(0x99), slots};
-    const auto out = encode_status(v);
-    std::vector<uint8_t> want = {0xbc, 0x01, 0x82, 11 + 28, 1, 0, 87, 6, 0xc0, 0xff, 0xee, 0, 0, 0x99, 4};
+    StatusView v4{1, 0, 87, 6, addr(0x99), slots};
+    const auto out4 = encode_status(v4);
+    std::vector<uint8_t> want = {0xbc, 0x01, 0x82, 11 + 28 + 3, 1, 0, 87, 6, 0xc0, 0xff, 0xee, 0, 0, 0x99, 4};
     for (uint8_t i = 1; i <= 4; ++i) {
         const std::vector<uint8_t> s = {0xc0, 0xff, 0xee, 0, 0, i, 1};
         want.insert(want.end(), s.begin(), s.end());
     }
-    CHECK_EQ(out, want);
-    CHECK(out.size() <= kMaxFrame);
+    CHECK_EQ(std::vector<uint8_t>(out4.begin(), out4.begin() + want.size()), want);
+}
+
+TEST(status_appends_battery_detail) {
+    StatusView v{1, 1, 70, 3, addr(0x99), {}, 2, 0x1234};
+    const auto out = encode_status(v);
+    CHECK_EQ(out.size(), size_t{4 + 11 + 3});
+    CHECK_EQ(out[3], uint8_t{14});
+    CHECK_EQ(std::vector<uint8_t>(out.end() - 3, out.end()), bytes({2, 0x34, 0x12}));
+}
+
+TEST(status_unknown_battery) {
+    const auto out = encode_status(StatusView{});
+    CHECK_EQ(out[6], uint8_t{0xff});
+    CHECK_EQ(std::vector<uint8_t>(out.end() - 3, out.end()), bytes({0x00, 0xff, 0xff}));
+}
+
+TEST(hello_advertises_battery_capability) {
+    const auto f = handle_request(bytes({0xbc, 0x01, 0x01, 0}), "fw", []() { return StatusView{}; });
+    CHECK_EQ(std::vector<uint8_t>(f.begin() + 5, f.begin() + 9), bytes({0x03, 0, 0, 0}));
+    CHECK_EQ(kCapStatus | kCapBatteryDetail, uint32_t{3});
 }
 
 TEST(status_never_exceeds_max_frame_for_max_slots) {
     std::vector<Slot> slots(4, Slot{addr(1), Family::xbox_series, 0xdeadbeef});
     StatusView v{1, 1, 50, 3, addr(9), slots};
-    CHECK_EQ(encode_status(v).size(), size_t{4 + 11 + 28});
+    CHECK_EQ(encode_status(v).size(), size_t{46});
+    CHECK(encode_status(v).size() <= kMaxFrame);
 }
 
 TEST(parse_accepts_a_valid_request) {
@@ -95,7 +119,7 @@ TEST(handle_replies_to_hello_and_status) {
         return StatusView{1, 1, 40, 3, addr(1), {}};
     };
     const auto hello = handle_request(bytes({0xbc, 0x01, 0x01, 0}), "fw", get);
-    CHECK_EQ(hello, encode_hello(kCapStatus, "fw"));
+    CHECK_EQ(hello, encode_hello(kCapStatus | kCapBatteryDetail, "fw"));
     CHECK_EQ(status_calls, 0);
     const auto st = handle_request(bytes({0xbc, 0x01, 0x02, 0}), "fw", get);
     CHECK_EQ(st, encode_status(StatusView{1, 1, 40, 3, addr(1), {}}));
@@ -117,5 +141,13 @@ TEST(status_carries_slot_addresses_and_families_only) {
     // 7 bytes per slot: a link key (16 bytes) cannot fit, and Slot has none.
     std::vector<Slot> slots{Slot{addr(5), Family::xbox_series, 1}};
     const auto out = encode_status(StatusView{1, 1, 1, 3, addr(9), slots});
-    CHECK_EQ(out.size(), size_t{4 + 11 + 7});
+    CHECK_EQ(out.size(), size_t{4 + 11 + 7 + 3});
+}
+
+TEST(battery_age_is_whole_seconds_and_saturates) {
+    CHECK_EQ(battery_age_seconds(5999, 5000), uint16_t{0});
+    CHECK_EQ(battery_age_seconds(6000, 5000), uint16_t{1});
+    CHECK_EQ(battery_age_seconds(0xffffffffu, 0), uint16_t{kBatteryAgeMax});
+    // Millisecond counter wrap: 2 s elapsed across 2^32.
+    CHECK_EQ(battery_age_seconds(1000, 0xfffffc18u), uint16_t{2});
 }

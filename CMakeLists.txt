@@ -61,6 +61,8 @@ add_executable(bc250_receiver
     src/main.cpp
     src/bt/platform.cpp
     src/board/board.cpp
+    src/core/battery.cpp
+    src/core/battery_poll.cpp
     src/core/pairing_slots.cpp
     src/core/pairing_window.cpp
     src/core/power_policy.cpp

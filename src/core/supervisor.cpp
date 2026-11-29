@@ -62,6 +62,20 @@ void Supervisor::on_bt_report(uint32_t session, std::span<const uint8_t> report)
     flush();
 }
 
+void Supervisor::on_battery(uint32_t session, BatteryState state, uint32_t now_ms) {
+    if (session == 0 || session != active_) {
+        return;
+    }
+    battery_ = std::make_pair(state, now_ms);
+}
+
+void Supervisor::on_battery_failed(uint32_t session) {
+    if (session == 0 || session != active_) {
+        return;
+    }
+    battery_.reset();
+}
+
 void Supervisor::on_usb_out(std::span<const uint8_t> packet) {
     if (active_ == 0 || family_ != Family::xbox_series) {
         return;
@@ -169,6 +183,7 @@ void Supervisor::neutralise_state() {
     has_state_ = false;
     guide_ble_ = false;
     resync_ = false;
+    battery_.reset();
 }
 
 void Supervisor::flush() {

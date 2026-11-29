@@ -412,3 +412,67 @@ TEST(mount_with_guide_pressed_on_host_releases_it_after_neutral) {
     r.sup.tick(1);
     CHECK(r.usb.size() >= 2 && is_neutral(r.usb[0]) && is_guide(r.usb[1], false));
 }
+
+TEST(battery_kept_for_active_session) {
+    Rig r;
+    r.connect(1);
+    r.sup.on_battery(1, BatteryState{70, PowerSource::unknown}, 1234);
+    const auto b = r.sup.battery();
+    CHECK(b.has_value());
+    CHECK(b && b->first.percent == 70);
+    CHECK(b && b->first.source == PowerSource::unknown);
+    CHECK(b && b->second == 1234u);
+}
+
+TEST(battery_cleared_on_disconnect) {
+    Rig r;
+    r.connect(1);
+    r.sup.on_battery(1, BatteryState{70, PowerSource::unknown}, 10);
+    r.sup.on_disconnected(1);
+    CHECK(!r.sup.battery().has_value());
+}
+
+TEST(battery_from_stale_session_ignored) {
+    Rig r;
+    r.connect(2);
+    r.sup.on_battery(1, BatteryState{40, PowerSource::unknown}, 10);  // older session
+    CHECK(!r.sup.battery().has_value());
+    r.sup.on_battery(2, BatteryState{70, PowerSource::unknown}, 11);
+    r.sup.on_battery_failed(1);  // a stale failure must not clear the live value
+    CHECK(r.sup.battery().has_value());
+    r.sup.on_disconnected(2);
+    r.sup.on_battery(2, BatteryState{70, PowerSource::unknown}, 12);  // after disconnect
+    CHECK(!r.sup.battery().has_value());
+}
+
+TEST(new_session_starts_unknown) {
+    Rig r;
+    r.connect(1);
+    r.sup.on_battery(1, BatteryState{70, PowerSource::unknown}, 10);
+    r.sup.on_connected(2, Family::xbox_series);  // replaces session 1 without a disconnect
+    CHECK(!r.sup.battery().has_value());
+}
+
+TEST(read_failure_invalidates) {
+    Rig r;
+    r.connect(1);
+    r.sup.on_battery(1, BatteryState{70, PowerSource::unknown}, 10);
+    // The decision to invalidate (3 consecutive failed reads) belongs to
+    // BatteryPoll; the supervisor only drops the value it is told to drop.
+    r.sup.on_battery_failed(1);
+    CHECK(!r.sup.battery().has_value());
+    r.sup.on_battery(1, BatteryState{60, PowerSource::unknown}, 20);
+    CHECK(r.sup.battery().has_value());
+    CHECK(r.sup.battery() && r.sup.battery()->first.percent == 60);
+}
+
+TEST(quiet_source_keeps_value) {
+    Rig r;
+    r.connect(1);
+    r.sup.on_battery(1, BatteryState{70, PowerSource::unknown}, 1000);
+    r.sup.tick(1000 + 10 * 60 * 1000);
+    const auto b = r.sup.battery();
+    CHECK(b.has_value());
+    CHECK(b && b->first.percent == 70);
+    CHECK(b && b->second == 1000u);  // the update time stays, so the age grows
+}

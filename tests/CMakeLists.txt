@@ -82,3 +82,19 @@ add_executable(side_protocol_test
 target_include_directories(side_protocol_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
 target_compile_options(side_protocol_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME side_protocol COMMAND side_protocol_test)
+
+add_executable(battery_test
+    battery_test.cpp
+    ../src/core/battery.cpp
+)
+target_include_directories(battery_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(battery_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME battery COMMAND battery_test)
+
+add_executable(battery_poll_test
+    battery_poll_test.cpp
+    ../src/core/battery_poll.cpp
+)
+target_include_directories(battery_poll_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(battery_poll_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME battery_poll COMMAND battery_poll_test)

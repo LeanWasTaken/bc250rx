@@ -55,7 +55,7 @@ Any other request type is answered with ERROR carrying that type.
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 1 | `proto`, currently 1 |
-| 1 | 4 | capabilities, `u32`; bit 0 = STATUS supported |
+| 1 | 4 | capabilities, `u32`; bit 0 = STATUS supported, bit 1 = STATUS carries battery detail |
 | 5 | 0..32 | firmware version, ASCII, not terminated (the rest of the payload) |
 
 The firmware version is `git describe --tags --always` plus `-dirty` when
@@ -74,19 +74,31 @@ git checkout). It is cut to 32 bytes by shortening the describe part, so the
 | 4 | 6 | local Bluetooth address, most significant byte first (zeros before BTstack is up) |
 | 10 | 1 | slot count `n` (0..4) |
 | 11 | 7*n | per slot: 6-byte address (most significant byte first), family `u8` |
+| 11+7*n | 1 | power source: `0` unknown, `1` battery, `2` USB/charging (capability bit 1) |
+| 12+7*n | 2 | battery age in seconds, `u16` little-endian (capability bit 1) |
 
 Power status values: `0` disabled (built without `BC250_POWER_CONTROL`),
 `1` unknown, `2` off, `3` on, `4` pulsing, `5` confirming, `6` fault.
 
-Battery comes from bluepad32's controller battery for the ready session
-(its 1..255 scale mapped to 0..100). It is `0xFF` when no controller is
-ready or the controller reports no battery level.
+Battery is the level of the ready session's controller, 0..100. It is
+`0xFF` when no controller is ready or no level has been read.
+
+Bytes 0 to 10+7*n are identical to the first release (M1); the last three
+fields are appended and present when HELLO capability bit 1 is set. The age
+is whole seconds since the battery level last arrived, saturating at
+`0xFFFE`; `0xFFFF` means no reading has arrived. It makes a stale level
+visible: a controller that stops reporting keeps its last value with a
+growing age, while a disconnect, or three consecutive failed reads, resets to
+`0xFF` / `0xFFFF`; the next successful read restores it.
+For Xbox Series the level comes from the BLE Battery Service (BAS) and may
+be coarse, and the power source is always `0` (unknown) because BAS carries
+none. The source field exists for controllers that report it.
 
 The slot list is the remembered controllers in storage order. Only the
 address and family are reported; link keys and other bond data are never
 included.
 
-The largest STATUS frame is 43 bytes.
+The largest STATUS frame is 46 bytes.
 
 ## Versioning
 
@@ -96,6 +108,10 @@ The largest STATUS frame is 43 bytes.
 - A change that breaks this layout bumps the frame `version` byte and the
   HELLO `proto`. A version-2 frame is not accepted by a v1 receiver (no
   reply), so a host should send HELLO first and check `proto`.
+
+The M1 `tools/side_status.py` predated the trailing-bytes rule: it required
+exactly `11 + 7*n` payload bytes and rejects the extended STATUS. Replace any
+copy with the current tool, which accepts `>= 11 + 7*n` bytes.
 
 ## Permissions
 

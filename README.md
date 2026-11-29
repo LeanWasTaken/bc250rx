@@ -131,6 +131,26 @@ A vendor USB interface reports status (firmware version, battery, power
 state, remembered controllers) without affecting input. See
 `docs/side-channel.md`; `sudo python3 -I tools/side_status.py` queries it.
 
+## Battery
+
+The Xbox controller's battery comes from its Bluetooth Battery Service
+(0x180F) as a percentage, read once after connecting and then every 60 s. It
+is reported in the side-channel STATUS (byte 2, plus the appended power source
+and reading age, see `docs/side-channel.md`). Xbox reports no power source over
+BAS, so it is always "unknown". In one observed connect, the first read was 50 %, followed by
+100 % within seconds.
+
+Reading the service works, but it is not shown to track charge. In about
+66 minutes of play, a controller on firmware 5.15.3168 reported a constant
+100 %. The only other value seen was 50 % as the first read after a connect, so
+the controller may expose only coarse levels. Treat the value as a rough
+indicator, and use the age field to judge staleness.
+
+The host does not get a `power_supply` device for the Xbox controller in
+standalone mode: xpad and SDL's GIP path do not read battery from wired pads,
+and the receiver presents itself as one. Sony controllers, once supported, will
+get native battery through the kernel's hid-playstation driver.
+
 ## Licence
 
 The project's own code is MIT, see `LICENSE`. Built firmware also carries

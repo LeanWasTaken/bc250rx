@@ -27,8 +27,14 @@ inline constexpr uint8_t kStatusReply = 0x82;
 inline constexpr uint8_t kError = 0xff;
 
 inline constexpr uint32_t kCapStatus = 1u << 0;
+// STATUS carries power_source and battery_age_s after the slot list.
+inline constexpr uint32_t kCapBatteryDetail = 1u << 1;
 
 inline constexpr uint8_t kBatteryUnknown = 0xff;
+// battery_age_s is seconds since the last battery update, saturating here;
+// kBatteryAgeNever means no reading has arrived.
+inline constexpr uint16_t kBatteryAgeMax = 0xfffe;
+inline constexpr uint16_t kBatteryAgeNever = 0xffff;
 
 struct Frame {
     uint8_t type;
@@ -46,7 +52,16 @@ struct StatusView {
     uint8_t power = 0;      // PowerStatus numeric value
     BtAddr local_addr{};
     std::span<const Slot> slots;  // at most PairingSlots::kMax
+    uint8_t power_source = 0;     // PowerSource value; 0 unknown
+    uint16_t battery_age_s = kBatteryAgeNever;
 };
+
+// Seconds since `last_update_ms` for the wire field, saturating at kBatteryAgeMax.
+// Unsigned subtraction keeps it correct across the 32-bit millisecond wrap.
+inline uint16_t battery_age_seconds(uint32_t now_ms, uint32_t last_update_ms) {
+    const uint32_t s = (now_ms - last_update_ms) / 1000;
+    return s > kBatteryAgeMax ? kBatteryAgeMax : static_cast<uint16_t>(s);
+}
 
 // The version string is cut to kMaxVersionLen bytes.
 std::vector<uint8_t> encode_hello(uint32_t capabilities, std::string_view firmware_version);
@@ -65,7 +80,7 @@ std::vector<uint8_t> handle_request(std::span<const uint8_t> packet, std::string
     }
     switch (frame->type) {
         case kHelloRequest:
-            return encode_hello(kCapStatus, firmware_version);
+            return encode_hello(kCapStatus | kCapBatteryDetail, firmware_version);
         case kStatusRequest:
             return encode_status(status());
         default:

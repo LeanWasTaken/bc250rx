@@ -7,6 +7,8 @@
 
 #include "bc250/config.hpp"
 #include "board/board.hpp"
+#include "core/battery.hpp"
+#include "core/battery_poll.hpp"
 #include "core/pairing_slots.hpp"
 #include "core/pairing_window.hpp"
 
@@ -22,6 +24,7 @@ namespace {
 // BTstack TLV tag holding PairingSlots::serialize().
 constexpr uint32_t kSlotsTag = (uint32_t{'B'} << 24) | (uint32_t{'C'} << 16) | (uint32_t{'2'} << 8) | uint32_t{'5'};
 constexpr uint32_t kPollMs = 10;
+constexpr uint32_t kBatteryIntervalMs = bc250::BatteryPoll::kIntervalMs;
 
 // Single-producer ring: written by Bluetooth callbacks, read by the consumer.
 // Both run on the BTstack run loop thread, so the atomics only document and
@@ -58,6 +61,20 @@ void push_lifecycle(EventType type, uint32_t session) {
     queue_commit();
 }
 
+void push_battery(uint32_t session, const bc250::BatteryState* state) {
+    Event* e = queue_claim(true);
+    if (e == nullptr) {
+        loge("platform: event queue full, battery event lost\n");
+        return;
+    }
+    e->type = EventType::battery;
+    e->session = session;
+    e->len = 0;
+    e->battery_failed = state == nullptr;
+    e->battery = state != nullptr ? *state : bc250::BatteryState{};
+    queue_commit();
+}
+
 // One entry per Bluepad32 device slot that currently has a live session.
 struct Link {
     uni_hid_device_t* dev = nullptr;
@@ -68,6 +85,11 @@ struct Link {
     // Newest output report that hit a busy link; report ID first.
     std::array<uint8_t, 16> pending_out{};
     uint8_t pending_out_len = 0;
+    // Battery Service client. Connected once after `ready`, with BTstack's own
+    // polling off: `battery` schedules every read.
+    enum class Bas : uint8_t { idle, connecting, connected, absent } bas = Bas::idle;
+    uint16_t bas_cid = 0;
+    bc250::BatteryPoll battery{kBatteryIntervalMs};
 };
 std::array<Link, CONFIG_BLUEPAD32_MAX_DEVICES> g_links;
 uint32_t g_next_session = 1;
@@ -111,6 +133,90 @@ void on_raw_report(uni_hid_device_t* d, const uint8_t* report, uint16_t len) {
     }
     if (link->chained_parse != nullptr) {
         link->chained_parse(d, report, len);
+    }
+}
+
+Link* link_for_bas(uint16_t cid) {
+    for (Link& l : g_links) {
+        if (l.dev != nullptr && l.bas_cid == cid && cid != 0) {
+            return &l;
+        }
+    }
+    return nullptr;
+}
+
+// Reports a reading BatteryPoll gave up on, once.
+void flush_battery_invalidation(Link& link) {
+    if (link.battery.take_invalidated()) {
+        logi("battery: reading lost, session %lu\n", static_cast<unsigned long>(link.session));
+        push_battery(link.session, nullptr);
+    }
+}
+
+// A connect or read that failed for a reason other than "busy" counts like an
+// unanswered read: the next attempt waits the regular interval and three in a
+// row drop the reading.
+void attempt_failed(Link& link, uint32_t now) {
+    link.battery.on_sent(now);
+    link.battery.on_result(false);
+    flush_battery_invalidation(link);
+}
+
+// Statuses that mean "another GATT procedure is outstanding, ask again".
+bool is_busy(uint8_t status) {
+    return status == GATT_CLIENT_BUSY || status == GATT_CLIENT_IN_WRONG_STATE || status == ERROR_CODE_COMMAND_DISALLOWED;
+}
+
+// BTstack GATT service events for the Battery Service client. Copies and
+// enqueues only; reads are issued from poll().
+void on_bas_event(uint8_t packet_type, uint16_t, uint8_t* packet, uint16_t) {
+    if (packet_type != HCI_EVENT_PACKET || hci_event_packet_get_type(packet) != HCI_EVENT_GATTSERVICE_META) {
+        return;
+    }
+    switch (hci_event_gattservice_meta_get_subevent_code(packet)) {
+        case GATTSERVICE_SUBEVENT_BATTERY_SERVICE_CONNECTED: {
+            Link* link = link_for_bas(gattservice_subevent_battery_service_connected_get_bas_cid(packet));
+            if (link == nullptr) {
+                return;
+            }
+            const uint8_t status = gattservice_subevent_battery_service_connected_get_status(packet);
+            if (status == ERROR_CODE_SUCCESS) {
+                link->bas = Link::Bas::connected;
+            } else if (status == ERROR_CODE_UNSUPPORTED_FEATURE_OR_PARAMETER_VALUE) {
+                // BTstack's "service not found" (no instance, battery_service_client.c): final.
+                logi("battery: no battery service\n");
+                link->bas = Link::Bas::absent;
+            } else {
+                // Transient (ATT error, link trouble). BTstack has already freed
+                // its client; try again after the regular interval.
+                logi("battery: connect failed, status %#x\n", status);
+                link->bas = Link::Bas::idle;
+                link->bas_cid = 0;
+                attempt_failed(*link, board::now_ms());
+            }
+            break;
+        }
+        case GATTSERVICE_SUBEVENT_BATTERY_SERVICE_LEVEL: {
+            Link* link = link_for_bas(gattservice_subevent_battery_service_level_get_bas_cid(packet));
+            if (link == nullptr) {
+                return;
+            }
+            // A non-zero ATT status is a failed read, never a level of 0 %.
+            const uint8_t att = gattservice_subevent_battery_service_level_get_att_status(packet);
+            if (att == ATT_ERROR_SUCCESS) {
+                const bc250::BatteryState state = bc250::battery_from_bas_level(
+                    gattservice_subevent_battery_service_level_get_level(packet));
+                link->battery.on_result(true);
+                push_battery(link->session, &state);
+            } else {
+                logi("battery: read failed, att status %#x\n", att);
+                link->battery.on_result(false);
+                flush_battery_invalidation(*link);
+            }
+            break;
+        }
+        default:
+            break;
     }
 }
 
@@ -294,6 +400,54 @@ void retry_pending_outputs() {
     }
 }
 
+void drive_battery(uint32_t now) {
+    for (Link& l : g_links) {
+        if (l.dev == nullptr || !l.ready) {
+            continue;
+        }
+        switch (l.bas) {
+            case Link::Bas::idle: {
+                if (!l.battery.poll(now, l.pending_out_len != 0)) {
+                    break;
+                }
+                uint16_t cid = 0;
+                const uint8_t status = battery_service_client_connect(l.dev->conn.handle, on_bas_event, 0, &cid);
+                if (status == ERROR_CODE_SUCCESS) {
+                    l.bas_cid = cid;
+                    l.bas = Link::Bas::connecting;
+                    break;
+                }
+                if (cid != 0) {
+                    // BTstack kept a half-made client; drop it.
+                    battery_service_client_disconnect(cid);
+                }
+                if (!is_busy(status)) {
+                    logi("battery: connect call failed, status %#x\n", status);
+                    attempt_failed(l, now);
+                }
+                break;
+            }
+            case Link::Bas::connected:
+                // Busy (another GATT procedure outstanding): nothing is
+                // recorded, so the read is offered again on the next poll.
+                if (l.battery.poll(now, l.pending_out_len != 0)) {
+                    const uint8_t status = battery_service_client_read_battery_level(l.bas_cid, 0);
+                    if (status == ERROR_CODE_SUCCESS) {
+                        l.battery.on_sent(now);
+                    } else if (!is_busy(status)) {
+                        logi("battery: read call failed, status %#x\n", status);
+                        attempt_failed(l, now);
+                    }
+                }
+                flush_battery_invalidation(l);
+                break;
+            case Link::Bas::connecting:
+            case Link::Bas::absent:
+                break;
+        }
+    }
+}
+
 void poll(btstack_timer_source_t* timer) {
     const uint32_t now = board::now_ms();
     const bool was_open = g_window.open(now);
@@ -305,6 +459,7 @@ void poll(btstack_timer_source_t* timer) {
     process_pending();
     update_led(now, g_window.open(now));
     retry_pending_outputs();
+    drive_battery(now);
     btstack_run_loop_set_timer(timer, kPollMs);
     btstack_run_loop_add_timer(timer);
 }
@@ -321,6 +476,7 @@ void on_init_complete() {
     bd_addr_t addr;
     gap_local_bd_addr(addr);
     logi("platform: BTstack up, local address %s\n", bd_addr_to_str(addr));
+    battery_service_client_init();
     load_slots();
     uni_bt_start_scanning_and_autoconnect_unsafe();
     btstack_run_loop_set_timer_handler(&g_poll_timer, poll);
@@ -372,6 +528,9 @@ void on_device_disconnected(uni_hid_device_t* d) {
     if (link->ready) {
         --g_connected_sessions;
     }
+    // BTstack's BAS client frees itself on HCI disconnect (its handler runs
+    // after the GATT client's, which reports any pending query first). An
+    // explicit disconnect here could free it before that report arrives.
     push_lifecycle(EventType::disconnected, link->session);
     *link = Link{};
 }
@@ -460,18 +619,6 @@ bc250::BtAddr local_address() {
         out = to_addr(a);
     }
     return out;
-}
-
-uint8_t battery_percent() {
-    for (const Link& l : g_links) {
-        if (l.dev == nullptr || !l.ready) {
-            continue;
-        }
-        // bluepad32: 0 not available, 1 empty .. 255 full.
-        const uint8_t b = l.dev->controller.battery;
-        return b == 0 ? uint8_t{0xff} : static_cast<uint8_t>((static_cast<unsigned>(b) - 1) * 100 / 254);
-    }
-    return 0xff;
 }
 
 void platform_register() {

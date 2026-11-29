@@ -21,6 +21,7 @@ USBDEVFS_RELEASEINTERFACE = 0x80045510
 USBDEVFS_BULK = 0xC0185502
 
 FAMILY = {0: "none", 1: "xbox_series"}
+SOURCE = {0: "unknown", 1: "battery", 2: "usb"}
 POWER = ["disabled", "unknown", "off", "on", "pulsing", "confirming", "fault"]
 
 
@@ -100,7 +101,7 @@ def main():
             print("proto %d  capabilities 0x%08x  firmware %s" % (p[0], caps, p[5:].decode("ascii", "replace")))
 
             t, p = request(fd, 0x02)
-            if t != 0x82 or len(p) < 11 or len(p) != 11 + 7 * p[10]:
+            if t != 0x82 or len(p) < 11 or len(p) < 11 + 7 * p[10]:
                 raise ValueError("unexpected STATUS reply type 0x%02x" % t)
             battery = "unknown" if p[2] == 0xFF else "%d%%" % p[2]
             power = POWER[p[3]] if p[3] < len(POWER) else "?(%d)" % p[3]
@@ -109,6 +110,14 @@ def main():
             for i in range(p[10]):
                 s = p[11 + 7 * i:18 + 7 * i]
                 print("slot %d: %s  family %s" % (i, addr_str(s[:6]), FAMILY.get(s[6], s[6])))
+            # power_source u8 + battery_age_s u16 LE follow the slots when the
+            # receiver sets capability bit 1; an M1 receiver ends after them.
+            tail = 11 + 7 * p[10]
+            if len(p) >= tail + 3:
+                src = SOURCE.get(p[tail], "?(%d)" % p[tail])
+                age = struct.unpack_from("<H", p, tail + 1)[0]
+                age_s = "never" if age == 0xFFFF else ("%d s" % age if age < 0xFFFE else ">= %d s" % age)
+                print("battery source %s  age %s" % (src, age_s))
         finally:
             fcntl.ioctl(fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", IFACE))
     finally:

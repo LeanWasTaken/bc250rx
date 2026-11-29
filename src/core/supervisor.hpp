@@ -1,0 +1,85 @@
+// Bridges one Bluetooth controller session to the GIP host: owns the order of
+// every input-side packet the host sees. Pure logic with injected transports
+// so host tests drive the real translators on fake I/O. All methods run on one
+// thread (the BTstack run loop in firmware), so no locking is needed.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <span>
+
+#include "core/family.hpp"
+#include "xbox/gip_translate.hpp"
+
+namespace bc250 {
+
+class Supervisor {
+public:
+    static constexpr size_t kQueueDepth = 32;
+
+    struct Io {
+        // Queues one packet on the GIP IN endpoint; false when it is busy or
+        // the host is not ready. The packet is retried, in order, by tick().
+        std::function<bool(std::span<const uint8_t>)> usb_send;
+        // Sends a BLE output report (starting at the report ID) to a session.
+        std::function<void(uint32_t session, std::span<const uint8_t>)> bt_send;
+    };
+
+    explicit Supervisor(Io io) : io_(std::move(io)) {}
+
+    // A supported controller is ready. Any earlier session is neutralised first.
+    void on_connected(uint32_t session, Family family);
+    void on_disconnected(uint32_t session);
+    // Reports were dropped upstream, so the state derived so far may be stale.
+    void on_bt_overflow(uint32_t session);
+    // `report` starts at the BLE report ID.
+    void on_bt_report(uint32_t session, std::span<const uint8_t> report);
+    void on_usb_out(std::span<const uint8_t> packet);
+    // The GIP interface became ready (true) or went away (false).
+    void on_usb_mounted(bool mounted);
+    // Retries queued packets. now_ms is unused today; kept for the main loop's
+    // uniform tick signature.
+    void tick(uint32_t now_ms);
+
+    // Family of the active session (Family::none when no controller is ready).
+    Family active_family() const { return family_; }
+    bool connected() const { return active_ != 0; }
+
+    // True once per pending request; set on connect and on each Guide press.
+    bool take_power_request();
+
+private:
+    struct Entry {
+        std::array<uint8_t, xbox::kGipInputLen> data{};
+        size_t len = 0;
+        int8_t guide = -1;  // 1: Guide press, 0: Guide release, -1: not a Guide packet
+    };
+
+    void push_input(std::array<uint8_t, xbox::kGipInputLen> packet);
+    void push_guide(bool pressed);
+    void push(const Entry& entry);
+    void recover(bool resync);
+    void neutralise_state();
+    void flush();
+
+    Io io_;
+    std::array<Entry, kQueueDepth> queue_{};
+    size_t head_ = 0;
+    size_t count_ = 0;
+
+    uint32_t active_ = 0;  // 0: no controller
+    Family family_ = Family::none;
+    bool mounted_ = false;
+    bool has_state_ = false;  // a valid input report arrived on this session
+    std::array<uint8_t, xbox::kGipInputLen> current_ = xbox::gip_neutral_input(0);
+    bool guide_ble_ = false;   // last Guide state the controller reported
+    bool host_guide_ = false;  // the host accepted a Guide press and no release since
+    bool resync_ = false;      // resend current_ once the queue drains after an overflow
+    bool power_request_ = false;
+    uint8_t input_seq_ = 0;
+    uint8_t guide_seq_ = 0;
+};
+
+}  // namespace bc250

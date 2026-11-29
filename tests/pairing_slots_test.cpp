@@ -1,0 +1,177 @@
+#include "test_main.hpp"
+
+#include <vector>
+
+#include "core/pairing_slots.hpp"
+
+using namespace bc250;
+
+namespace {
+
+BtAddr addr(uint8_t last) { return BtAddr{0xc0, 0xff, 0xee, 0x00, 0x00, last}; }
+
+PairingSlots full_slots() {
+    PairingSlots s;
+    for (uint8_t i = 1; i <= 4; ++i) {
+        s.admit(addr(i), Family::xbox_series, i * 10);
+    }
+    return s;
+}
+
+}  // namespace
+
+TEST(admit_into_empty_then_contains) {
+    PairingSlots s;
+    CHECK(!s.contains(addr(1)));
+    CHECK(!s.admit(addr(1), Family::xbox_series, 5).has_value());
+    CHECK(s.contains(addr(1)));
+    CHECK_EQ(s.slots().size(), size_t{1});
+    CHECK_EQ(s.slots()[0].last_used, uint32_t{5});
+}
+
+TEST(fifth_admit_evicts_smallest_last_used) {
+    PairingSlots s = full_slots();
+    auto evicted = s.admit(addr(5), Family::xbox_series, 100);
+    CHECK(evicted.has_value() && *evicted == addr(1));
+    CHECK(!s.contains(addr(1)));
+    CHECK(s.contains(addr(5)));
+    CHECK_EQ(s.slots().size(), PairingSlots::kMax);
+}
+
+TEST(touch_changes_the_eviction_victim) {
+    PairingSlots s = full_slots();
+    s.touch(addr(1), 90);
+    auto evicted = s.admit(addr(5), Family::xbox_series, 100);
+    CHECK(evicted.has_value() && *evicted == addr(2));
+    CHECK(s.contains(addr(1)));
+}
+
+TEST(touch_of_unknown_address_is_ignored) {
+    PairingSlots s = full_slots();
+    s.touch(addr(9), 500);
+    CHECK_EQ(s.slots().size(), PairingSlots::kMax);
+    CHECK(!s.contains(addr(9)));
+}
+
+TEST(readmit_present_does_not_grow_or_evict) {
+    PairingSlots s = full_slots();
+    CHECK(!s.admit(addr(2), Family::xbox_series, 200).has_value());
+    CHECK_EQ(s.slots().size(), PairingSlots::kMax);
+    for (const Slot& slot : s.slots()) {
+        if (slot.addr == addr(2)) {
+            CHECK_EQ(slot.last_used, uint32_t{200});
+        }
+    }
+}
+
+TEST(remove_present_and_absent) {
+    PairingSlots s = full_slots();
+    CHECK(s.remove(addr(3)));
+    CHECK(!s.contains(addr(3)));
+    CHECK(!s.remove(addr(3)));
+    CHECK_EQ(s.slots().size(), size_t{3});
+}
+
+TEST(next_counter_follows_largest_last_used) {
+    PairingSlots s;
+    CHECK_EQ(s.next_counter(), uint32_t{1});
+    s = full_slots();
+    CHECK_EQ(s.next_counter(), uint32_t{41});
+}
+
+TEST(serialize_round_trip_is_equal) {
+    PairingSlots s = full_slots();
+    s.touch(addr(2), 77);
+    const std::vector<uint8_t> bytes = s.serialize();
+    CHECK_EQ(bytes[0], uint8_t{0x01});
+    CHECK_EQ(bytes[1], uint8_t{4});
+    auto back = PairingSlots::deserialize(bytes);
+    CHECK(back.has_value());
+    CHECK(back->serialize() == bytes);
+    CHECK_EQ(back->slots().size(), s.slots().size());
+    for (size_t i = 0; i < s.slots().size(); ++i) {
+        CHECK(back->slots()[i].addr == s.slots()[i].addr);
+        CHECK(back->slots()[i].family == s.slots()[i].family);
+        CHECK_EQ(back->slots()[i].last_used, s.slots()[i].last_used);
+    }
+}
+
+TEST(empty_round_trip) {
+    PairingSlots s;
+    auto back = PairingSlots::deserialize(s.serialize());
+    CHECK(back.has_value());
+    CHECK_EQ(back->slots().size(), size_t{0});
+}
+
+TEST(deserialize_rejects_wrong_format_byte) {
+    std::vector<uint8_t> bytes = full_slots().serialize();
+    bytes[0] = 0x02;
+    CHECK(!PairingSlots::deserialize(bytes).has_value());
+}
+
+TEST(deserialize_rejects_count_above_max) {
+    std::vector<uint8_t> bytes = full_slots().serialize();
+    bytes[1] = 5;
+    bytes.resize(2 + 5 * (bytes.size() - 2) / 4, 0x01);
+    CHECK(!PairingSlots::deserialize(bytes).has_value());
+}
+
+TEST(deserialize_rejects_truncated_and_trailing_bytes) {
+    const std::vector<uint8_t> good = full_slots().serialize();
+    std::vector<uint8_t> shorter(good.begin(), good.end() - 1);
+    CHECK(!PairingSlots::deserialize(shorter).has_value());
+    CHECK(!PairingSlots::deserialize(std::vector<uint8_t>{}).has_value());
+    CHECK(!PairingSlots::deserialize(std::vector<uint8_t>{0x01}).has_value());
+    std::vector<uint8_t> longer = good;
+    longer.push_back(0);
+    CHECK(!PairingSlots::deserialize(longer).has_value());
+}
+
+TEST(deserialize_rejects_duplicates_and_unknown_family) {
+    PairingSlots s;
+    s.admit(addr(1), Family::xbox_series, 1);
+    s.admit(addr(2), Family::xbox_series, 2);
+    std::vector<uint8_t> dup = s.serialize();
+    for (size_t i = 0; i < 6; ++i) {
+        dup[2 + 11 + i] = dup[2 + i];
+    }
+    CHECK(!PairingSlots::deserialize(dup).has_value());
+    std::vector<uint8_t> fam = s.serialize();
+    fam[2 + 6] = 0x7f;
+    CHECK(!PairingSlots::deserialize(fam).has_value());
+}
+
+TEST(stranger_rejected_with_window_closed) {
+    PairingSlots s = full_slots();
+    CHECK(!admit_discovery(addr(9), false, s));
+}
+
+TEST(bonded_accepted_with_window_closed) {
+    PairingSlots s = full_slots();
+    CHECK(admit_discovery(addr(3), false, s));
+}
+
+TEST(stranger_accepted_with_window_open) {
+    PairingSlots s = full_slots();
+    CHECK(admit_discovery(addr(9), true, s));
+}
+
+TEST(only_series_ble_identity_is_supported) {
+    CHECK(!supported_device(0x045e, 0x0b12));
+    CHECK(supported_device(0x045e, 0x0b13));
+    CHECK(!supported_device(0x054c, 0x0b13));
+}
+
+TEST(identity_prefers_resolved_over_connection_address) {
+    const BtAddr rpa{0x4a, 0x11, 0x22, 0x33, 0x44, 0x55};
+    CHECK(select_identity(addr(7), rpa) == addr(7));
+    CHECK(select_identity(std::nullopt, rpa) == rpa);
+}
+
+TEST(resolvable_private_address_has_top_bits_01) {
+    CHECK(is_resolvable_private(BtAddr{0x40, 0, 0, 0, 0, 0}));
+    CHECK(is_resolvable_private(BtAddr{0x7f, 0, 0, 0, 0, 0}));
+    CHECK(!is_resolvable_private(BtAddr{0xc0, 0xff, 0xee, 0, 0, 1}));  // static random
+    CHECK(!is_resolvable_private(BtAddr{0x00, 0, 0, 0, 0, 0}));
+    CHECK(!is_resolvable_private(BtAddr{0x80, 0, 0, 0, 0, 0}));  // non-resolvable random
+}

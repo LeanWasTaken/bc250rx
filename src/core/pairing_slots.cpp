@@ -1,0 +1,130 @@
+#include "core/pairing_slots.hpp"
+
+#include <algorithm>
+
+namespace bc250 {
+namespace {
+
+constexpr uint8_t kFormat = 0x01;
+constexpr size_t kEntryBytes = 6 + 1 + 4;
+constexpr uint16_t kMicrosoftVid = 0x045e;
+constexpr uint16_t kSeriesBlePid = 0x0b13;
+
+}  // namespace
+
+bool PairingSlots::contains(const BtAddr& addr) const {
+    return std::any_of(slots_.begin(), slots_.begin() + count_, [&](const Slot& s) { return s.addr == addr; });
+}
+
+std::optional<BtAddr> PairingSlots::admit(const BtAddr& addr, Family family, uint32_t counter) {
+    for (size_t i = 0; i < count_; ++i) {
+        if (slots_[i].addr == addr) {
+            slots_[i].family = family;
+            slots_[i].last_used = counter;
+            return std::nullopt;
+        }
+    }
+    if (count_ < kMax) {
+        slots_[count_++] = Slot{addr, family, counter};
+        return std::nullopt;
+    }
+    // Oldest counter loses. Ties go to the earlier slot.
+    size_t victim = 0;
+    for (size_t i = 1; i < count_; ++i) {
+        if (slots_[i].last_used < slots_[victim].last_used) {
+            victim = i;
+        }
+    }
+    const BtAddr evicted = slots_[victim].addr;
+    slots_[victim] = Slot{addr, family, counter};
+    return evicted;
+}
+
+void PairingSlots::touch(const BtAddr& addr, uint32_t counter) {
+    for (size_t i = 0; i < count_; ++i) {
+        if (slots_[i].addr == addr) {
+            slots_[i].last_used = counter;
+            return;
+        }
+    }
+}
+
+bool PairingSlots::remove(const BtAddr& addr) {
+    for (size_t i = 0; i < count_; ++i) {
+        if (slots_[i].addr == addr) {
+            for (size_t j = i + 1; j < count_; ++j) {
+                slots_[j - 1] = slots_[j];
+            }
+            --count_;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t PairingSlots::next_counter() const {
+    uint32_t largest = 0;
+    for (const Slot& s : slots()) {
+        largest = std::max(largest, s.last_used);
+    }
+    return largest + 1;
+}
+
+std::vector<uint8_t> PairingSlots::serialize() const {
+    // Sized up front and filled by index; GCC 14 misreports push_back growth
+    // here as free-nonheap-object under -Werror.
+    std::vector<uint8_t> out(2 + count_ * kEntryBytes);
+    out[0] = kFormat;
+    out[1] = static_cast<uint8_t>(count_);
+    uint8_t* p = out.data() + 2;
+    for (const Slot& s : slots()) {
+        std::copy(s.addr.begin(), s.addr.end(), p);
+        p[6] = static_cast<uint8_t>(s.family);
+        for (int i = 0; i < 4; ++i) {
+            p[7 + i] = static_cast<uint8_t>(s.last_used >> (8 * i));
+        }
+        p += kEntryBytes;
+    }
+    return out;
+}
+
+std::optional<PairingSlots> PairingSlots::deserialize(std::span<const uint8_t> bytes) {
+    if (bytes.size() < 2 || bytes[0] != kFormat) {
+        return std::nullopt;
+    }
+    const size_t count = bytes[1];
+    if (count > kMax || bytes.size() != 2 + count * kEntryBytes) {
+        return std::nullopt;
+    }
+    PairingSlots result;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* p = bytes.data() + 2 + i * kEntryBytes;
+        Slot s{};
+        std::copy(p, p + 6, s.addr.begin());
+        if (p[6] != static_cast<uint8_t>(Family::xbox_series)) {
+            return std::nullopt;
+        }
+        s.family = Family::xbox_series;
+        s.last_used = static_cast<uint32_t>(p[7]) | static_cast<uint32_t>(p[8]) << 8 |
+                      static_cast<uint32_t>(p[9]) << 16 | static_cast<uint32_t>(p[10]) << 24;
+        if (result.contains(s.addr)) {
+            return std::nullopt;
+        }
+        result.slots_[result.count_++] = s;
+    }
+    return result;
+}
+
+BtAddr select_identity(const std::optional<BtAddr>& resolved, const BtAddr& connection) {
+    return resolved.value_or(connection);
+}
+
+bool is_resolvable_private(const BtAddr& addr) { return (addr[0] & 0xc0) == 0x40; }
+
+bool admit_discovery(const BtAddr& addr, bool window_open, const PairingSlots& slots) {
+    return window_open || slots.contains(addr);
+}
+
+bool supported_device(uint16_t vid, uint16_t pid) { return vid == kMicrosoftVid && pid == kSeriesBlePid; }
+
+}  // namespace bc250

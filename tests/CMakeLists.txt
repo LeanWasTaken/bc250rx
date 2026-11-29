@@ -1,0 +1,84 @@
+cmake_minimum_required(VERSION 3.21)
+project(bc250_receiver_host_tests CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+enable_testing()
+
+# Test sources are listed explicitly. Each module has its own executable and
+# ctest name (e.g. `ctest -R pairing_slots`); host_tests is the harness selftest.
+add_executable(host_tests
+    harness_selftest.cpp
+)
+target_include_directories(host_tests PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_compile_options(host_tests PRIVATE -Wall -Wextra -Werror)
+
+add_test(NAME host_tests COMMAND host_tests)
+
+add_executable(gip_translate_test
+    gip_translate_test.cpp
+    ../src/xbox/gip_translate.cpp
+)
+target_include_directories(gip_translate_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(gip_translate_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME gip_translate COMMAND gip_translate_test)
+
+add_executable(identity_test
+    identity_test.cpp
+    ../src/usb/identity.cpp
+)
+target_include_directories(identity_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(identity_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME identity COMMAND identity_test)
+
+add_executable(gip_link_test
+    gip_link_test.cpp
+    ../src/usb/gip_link.cpp
+    ../src/xbox/gip_translate.cpp
+)
+target_include_directories(gip_link_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(gip_link_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME gip_link COMMAND gip_link_test)
+
+add_executable(pairing_slots_test
+    pairing_slots_test.cpp
+    ../src/core/pairing_slots.cpp
+)
+target_include_directories(pairing_slots_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(pairing_slots_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME pairing_slots COMMAND pairing_slots_test)
+
+add_executable(pairing_window_test
+    pairing_window_test.cpp
+    ../src/core/pairing_window.cpp
+)
+target_include_directories(pairing_window_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(pairing_window_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME pairing_window COMMAND pairing_window_test)
+
+add_executable(supervisor_test
+    supervisor_test.cpp
+    ../src/core/supervisor.cpp
+    ../src/xbox/gip_translate.cpp
+)
+target_include_directories(supervisor_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(supervisor_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME supervisor COMMAND supervisor_test)
+
+add_executable(power_policy_test
+    power_policy_test.cpp
+    ../src/core/power_policy.cpp
+)
+target_include_directories(power_policy_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(power_policy_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME power_policy COMMAND power_policy_test)
+
+add_executable(side_protocol_test
+    side_protocol_test.cpp
+    ../src/core/side_protocol.cpp
+)
+target_include_directories(side_protocol_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(side_protocol_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME side_protocol COMMAND side_protocol_test)

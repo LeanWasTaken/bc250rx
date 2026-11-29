@@ -1,0 +1,108 @@
+cmake_minimum_required(VERSION 3.21)
+
+# Pinned SDK; the environment's PICO_SDK_PATH is deliberately ignored.
+set(PICO_SDK_PATH ${CMAKE_CURRENT_LIST_DIR}/third_party/pico-sdk)
+if(NOT DEFINED PICO_BOARD)
+    set(PICO_BOARD pico_w)
+endif()
+set(BLUEPAD32_ROOT ${CMAKE_CURRENT_LIST_DIR}/third_party/bluepad32)
+
+include(pico_sdk_import.cmake)
+
+project(bc250_receiver C CXX ASM)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(BC250_DEV_LOG "Dev build: CDC-ACM log interface and 1200-baud BOOTSEL reset" OFF)
+option(BC250_POWER_CONTROL "Drive the power pulse output; only enable when sense and pulse are wired" OFF)
+set(BC250_POWER_PULSE_PIN 16 CACHE STRING "GPIO driving the power-button optocoupler (active high)")
+set(BC250_POWER_SENSE_PIN 17 CACHE STRING "GPIO sensing BC250 running (active high, pulled down)")
+set(BC250_POWER_PULSE_MS 200 CACHE STRING "Power pulse width in ms")
+set(BC250_SENSE_DEBOUNCE_MS 50 CACHE STRING "Sense debounce in ms")
+set(BC250_POWER_ON_CONFIRM_MS 10000 CACHE STRING "Time to wait for sense to confirm power-on, in ms")
+set(BC250_PAIR_HOLD_MS 3000 CACHE STRING "BOOTSEL hold time that opens the pairing window, in ms")
+set(BC250_PAIR_WINDOW_MS 30000 CACHE STRING "Pairing window length in ms")
+
+if(BC250_DEV_LOG)
+    set(BC250_DEV_LOG_VALUE 1)
+else()
+    set(BC250_DEV_LOG_VALUE 0)
+endif()
+if(BC250_POWER_CONTROL)
+    set(BC250_POWER_CONTROL_VALUE true)
+else()
+    set(BC250_POWER_CONTROL_VALUE false)
+endif()
+
+# Visible to the TinyUSB and BTstack C sources as well as to project code.
+add_compile_definitions(BC250_DEV_LOG=${BC250_DEV_LOG_VALUE})
+
+pico_sdk_init()
+
+# The version is re-evaluated on every build, not just at configure time.
+add_custom_target(bc250_version ALL
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_LIST_DIR}
+        -DTEMPLATE=${CMAKE_CURRENT_LIST_DIR}/src/version.hpp.in
+        -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/generated/bc250/version.hpp
+        -P ${CMAKE_CURRENT_LIST_DIR}/cmake/firmware_version.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/bc250/version.hpp
+    COMMENT "Generating firmware version")
+
+configure_file(src/config.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/generated/bc250/config.hpp @ONLY)
+
+# Bluepad32 5.0.0-beta1 built against the Pico SDK's own BTstack.
+add_subdirectory(${BLUEPAD32_ROOT}/src/components/bluepad32 libbluepad32)
+# sdkconfig.h and btstack_config.h are supplied from src/.
+target_include_directories(bluepad32 PUBLIC ${CMAKE_CURRENT_LIST_DIR}/src)
+
+add_executable(bc250_receiver
+    src/main.cpp
+    src/bt/platform.cpp
+    src/board/board.cpp
+    src/core/pairing_slots.cpp
+    src/core/pairing_window.cpp
+    src/core/power_policy.cpp
+    src/core/side_protocol.cpp
+    src/core/supervisor.cpp
+    src/usb/gip_driver.cpp
+    src/usb/gip_link.cpp
+    src/usb/identity.cpp
+    src/usb/side_channel_usb.cpp
+    src/usb/usb_descriptors.cpp
+    src/xbox/gip_translate.cpp
+)
+
+add_dependencies(bc250_receiver bc250_version)
+target_include_directories(bc250_receiver PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/src
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
+)
+# Vendor headers are not warning-clean; keep -Werror for project code only.
+target_include_directories(bc250_receiver SYSTEM PRIVATE
+    ${BLUEPAD32_ROOT}/src/components/bluepad32/include
+)
+target_compile_options(bc250_receiver PRIVATE -Wall -Wextra -Werror)
+
+target_link_libraries(bc250_receiver PRIVATE
+    pico_stdlib
+    pico_unique_id
+    pico_cyw43_arch_none
+    pico_btstack_classic
+    pico_btstack_ble
+    pico_btstack_cyw43
+    tinyusb_device
+    bluepad32
+)
+
+# Dev builds log over the CDC interface that usb_descriptors.cpp declares;
+# release builds log to UART0 (GP0, 115200).
+pico_enable_stdio_usb(bc250_receiver 0)
+if(BC250_DEV_LOG)
+    pico_enable_stdio_uart(bc250_receiver 0)
+else()
+    pico_enable_stdio_uart(bc250_receiver 1)
+endif()
+
+pico_add_extra_outputs(bc250_receiver)

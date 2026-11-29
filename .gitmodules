@@ -1,0 +1,6 @@
+[submodule "third_party/pico-sdk"]
+	path = third_party/pico-sdk
+	url = https://github.com/raspberrypi/pico-sdk.git
+[submodule "third_party/bluepad32"]
+	path = third_party/bluepad32
+	url = https://github.com/ricardoquesada/bluepad32.git

@@ -1,0 +1,10 @@
+// Generated from src/version.hpp.in by cmake/firmware_version.cmake at every build.
+#pragma once
+
+namespace config {
+
+// `git describe --tags --always` plus `-dirty` when tracked files differ from
+// HEAD; "unknown" outside a checkout. At most 32 bytes, suffix preserved.
+inline constexpr char kFirmwareVersion[] = "@BC250_FIRMWARE_VERSION@";
+
+}  // namespace config

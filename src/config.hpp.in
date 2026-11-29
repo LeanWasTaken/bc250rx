@@ -1,0 +1,16 @@
+// Generated from src/config.hpp.in by CMake. Values are the cache variables
+// of the same name; timings are milliseconds.
+#pragma once
+
+namespace config {
+
+inline constexpr bool kPowerControl = @BC250_POWER_CONTROL_VALUE@;
+inline constexpr unsigned kPowerPulsePin = @BC250_POWER_PULSE_PIN@;
+inline constexpr unsigned kPowerSensePin = @BC250_POWER_SENSE_PIN@;
+inline constexpr unsigned kPowerPulseMs = @BC250_POWER_PULSE_MS@;
+inline constexpr unsigned kSenseDebounceMs = @BC250_SENSE_DEBOUNCE_MS@;
+inline constexpr unsigned kPowerOnConfirmMs = @BC250_POWER_ON_CONFIRM_MS@;
+inline constexpr unsigned kPairHoldMs = @BC250_PAIR_HOLD_MS@;
+inline constexpr unsigned kPairWindowMs = @BC250_PAIR_WINDOW_MS@;
+
+}  // namespace config

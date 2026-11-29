@@ -1,0 +1,112 @@
+# Side channel protocol v1
+
+A read-only status channel next to the Xbox GIP interface. It carries no
+input, no rumble and no secrets: pairing keys never leave the receiver.
+
+## Transport
+
+- USB interface 1, class/subclass/protocol `ff/00/00` (vendor), always present
+  in every build, on the same device as the GIP interface (VID `045e`,
+  PID `0b12`).
+- Bulk OUT endpoint `0x05` (host to receiver), bulk IN endpoint `0x85`
+  (receiver to host), 64-byte packets.
+- One frame is exactly one bulk packet. Frames are never split or combined.
+- Request/response: the host sends one request and reads one reply. The
+  receiver never sends unsolicited frames. Replies are retried by the
+  receiver if the IN endpoint is busy. Replies arrive in request order. A reply
+  still waiting in the receiver (IN endpoint busy) is replaced by the reply to
+  a newer request, but one already accepted into the endpoint FIFO is still
+  delivered, so a host may receive replies to superseded requests. Hosts must
+  match replies by type and should keep one request in flight.
+
+The host finds the receiver by VID/PID plus an interface `ff/00/00`
+(the real Xbox controller shares the VID/PID but has no such interface).
+Claim interface 1 only; do not detach the driver from interface 0.
+
+## Frame
+
+All multi-byte fields are little-endian.
+
+    offset  size  field
+    0       1     magic = 0xBC
+    1       1     version = 0x01
+    2       1     type
+    3       1     length of payload in bytes (0..60)
+    4       n     payload
+
+A valid frame is exactly `4 + length` bytes and at most 64 bytes. A packet
+with a wrong magic, a version other than 1, or a length that does not match
+the packet is ignored: the receiver sends no reply.
+
+## Types
+
+| Type | Name | Direction | Payload |
+| --- | --- | --- | --- |
+| `0x01` | HELLO request | host to receiver | empty |
+| `0x81` | HELLO reply | receiver to host | see below |
+| `0x02` | STATUS request | host to receiver | empty |
+| `0x82` | STATUS reply | receiver to host | see below |
+| `0xFF` | ERROR | receiver to host | `u8` offending request type |
+
+Any other request type is answered with ERROR carrying that type.
+
+### HELLO reply (`0x81`)
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | `proto`, currently 1 |
+| 1 | 4 | capabilities, `u32`; bit 0 = STATUS supported |
+| 5 | 0..32 | firmware version, ASCII, not terminated (the rest of the payload) |
+
+The firmware version is `git describe --tags --always` plus `-dirty` when
+tracked files differ from HEAD, evaluated on every build (`unknown` outside a
+git checkout). It is cut to 32 bytes by shortening the describe part, so the
+`-dirty` suffix is never lost.
+
+### STATUS reply (`0x82`)
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | active family: `0` none, `1` Xbox Series |
+| 1 | 1 | connected: `1` when a controller session is ready, else `0` |
+| 2 | 1 | battery: 0..100 percent, or `0xFF` when unknown |
+| 3 | 1 | power status (below) |
+| 4 | 6 | local Bluetooth address, most significant byte first (zeros before BTstack is up) |
+| 10 | 1 | slot count `n` (0..4) |
+| 11 | 7*n | per slot: 6-byte address (most significant byte first), family `u8` |
+
+Power status values: `0` disabled (built without `BC250_POWER_CONTROL`),
+`1` unknown, `2` off, `3` on, `4` pulsing, `5` confirming, `6` fault.
+
+Battery comes from bluepad32's controller battery for the ready session
+(its 1..255 scale mapped to 0..100). It is `0xFF` when no controller is
+ready or the controller reports no battery level.
+
+The slot list is the remembered controllers in storage order. Only the
+address and family are reported; link keys and other bond data are never
+included.
+
+The largest STATUS frame is 43 bytes.
+
+## Versioning
+
+- A host must ignore capability bits and trailing payload bytes it does not
+  know. Receivers may add capability bits and append fields to a reply within
+  protocol 1 only if older hosts that ignore them keep working.
+- A change that breaks this layout bumps the frame `version` byte and the
+  HELLO `proto`. A version-2 frame is not accepted by a v1 receiver (no
+  reply), so a host should send HELLO first and check `proto`.
+
+## Permissions
+
+Opening the device needs access to `/dev/bus/usb/BBB/DDD`: run as root or add
+a udev rule, for example
+
+    SUBSYSTEM=="usb", ATTR{idVendor}=="045e", ATTR{idProduct}=="0b12", MODE="0660", GROUP="plugdev"
+
+## Example
+
+`tools/side_status.py` implements the host side with usbfs and the standard
+library only:
+
+    sudo python3 -I tools/side_status.py

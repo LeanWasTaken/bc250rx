@@ -1,0 +1,63 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+#include "core/pairing_slots.hpp"
+
+namespace bt {
+
+// One Bluetooth session is one connection of one controller. Ids increase
+// monotonically from 1 and are never reused, so anything that remembers an id
+// can tell a stale connection from the current one.
+enum class EventType : uint8_t {
+    connected,     // link up; identity not yet checked
+    ready,         // supported controller accepted; reports follow
+    report,        // raw input report, starting at the report ID
+    overflow,      // reports were dropped; state derived so far may be stale
+    disconnected,  // session over; no further events carry this id
+};
+
+struct Event {
+    static constexpr size_t kMaxReport = 64;
+
+    EventType type = EventType::connected;
+    uint32_t session = 0;
+    uint8_t len = 0;  // valid bytes of data (report events only)
+    std::array<uint8_t, kMaxReport> data{};
+
+    std::span<const uint8_t> report() const { return {data.data(), len}; }
+};
+
+// Installs the Bluepad32 platform. Must run before uni_init().
+void platform_register();
+
+// Single consumer side of the single-producer event queue filled from the
+// Bluetooth callbacks. Returns false when empty. Lifecycle events
+// (connected/ready/overflow/disconnected) keep a reserve and are not displaced
+// by report floods; report events are dropped first and announced by an
+// overflow event.
+bool pop_event(Event& out);
+
+// Sends a BLE HID output report (`report` starts at the report ID, e.g. 0x03
+// for Xbox rumble) to a live session. Returns false and sends nothing when the
+// session is unknown, stale or not ready. If the link is momentarily busy the
+// newest report is held and retried from the poll timer (latest wins, so a
+// rumble stop is never lost behind a start).
+bool send_output(uint32_t session, std::span<const uint8_t> report);
+
+// Read-only views for the side channel. All run on the BTstack run loop.
+// The remembered controllers; valid until the next poll may change them.
+std::span<const bc250::Slot> slots();
+// This adapter's Bluetooth address (zeros until BTstack is up).
+bc250::BtAddr local_address();
+// Battery of the ready controller as 0-100, or 0xFF when there is none or
+// bluepad32 has no reading (its field is 0 for "not available").
+uint8_t battery_percent();
+
+// Logs the local Bluetooth address and discovery counters.
+void log_status();
+
+}  // namespace bt

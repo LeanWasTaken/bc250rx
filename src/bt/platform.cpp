@@ -82,9 +82,14 @@ struct Link {
     bool ready = false;
     bool overflowed = false;  // an overflow event is outstanding for this session
     void (*chained_parse)(uni_hid_device_t*, const uint8_t*, uint16_t) = nullptr;
-    // Newest output report that hit a busy link; report ID first.
-    std::array<uint8_t, 16> pending_out{};
+    static constexpr size_t kOutMax = 16;
+    // Newest output report that hit a busy link; report ID first. Only a
+    // holding place for the retry: BTstack is never given a pointer into it.
+    std::array<uint8_t, kOutMax> pending_out{};
     uint8_t pending_out_len = 0;
+    // Buffers BTstack reads output reports from (see write_output).
+    std::array<std::array<uint8_t, kOutMax>, 2> stage{};
+    uint8_t stage_next = 0;
     // Battery Service client. Connected once after `ready`, with BTstack's own
     // polling off: `battery` schedules every read.
     enum class Bas : uint8_t { idle, connecting, connected, absent } bas = Bas::idle;
@@ -383,9 +388,27 @@ void update_led(uint32_t now_ms, bool window_open) {
 // Writes `report` (report ID first) to the controller's HID output report
 // characteristic. Bluepad32's own Xbox rumble path does the same for BLE
 // firmware 5 controllers.
-uint8_t write_output(const Link& link, const uint8_t* report, uint8_t len) {
-    return hids_host_send_write_report(link.dev->hids_cid, report[0], HID_REPORT_TYPE_OUTPUT, report + 1,
-                                       static_cast<uint8_t>(len - 1));
+//
+// hids_host_send_write_report keeps the pointer it is given and builds the ATT
+// PDU from it later, once the GATT client is idle (hids_host.c stores it, and
+// the write completes on the ATT response). So the bytes must outlive this
+// call. It refuses with COMMAND_DISALLOWED unless the previous write has
+// completed, and stores nothing on any refusal; therefore a successful call
+// proves the other stage buffer is free and a failed one proves this buffer
+// was not taken. Alternating buffers, flipped only on success, keeps the
+// in-flight one untouched. `len` must not exceed Link::kOutMax.
+uint8_t write_output(Link& link, const uint8_t* report, uint8_t len) {
+    if (len < 2 || len > Link::kOutMax) {
+        return ERROR_CODE_PARAMETER_OUT_OF_MANDATORY_RANGE;
+    }
+    auto& buf = link.stage[link.stage_next];
+    std::copy(report, report + len, buf.begin());
+    const uint8_t status = hids_host_send_write_report(link.dev->hids_cid, buf[0], HID_REPORT_TYPE_OUTPUT,
+                                                       buf.data() + 1, static_cast<uint8_t>(len - 1));
+    if (status == ERROR_CODE_SUCCESS) {
+        link.stage_next ^= 1;
+    }
+    return status;
 }
 
 void retry_pending_outputs() {
@@ -585,7 +608,7 @@ bool pop_event(Event& out) {
 }
 
 bool send_output(uint32_t session, std::span<const uint8_t> report) {
-    if (session == 0 || report.size() < 2 || report.size() > Link{}.pending_out.size()) {
+    if (session == 0 || report.size() < 2 || report.size() > Link::kOutMax) {
         return false;
     }
     for (Link& l : g_links) {
@@ -598,11 +621,13 @@ bool send_output(uint32_t session, std::span<const uint8_t> report) {
             l.pending_out_len = static_cast<uint8_t>(report.size());
             return true;
         }
+        // Any other outcome also drops a held older report: retrying a stale
+        // rumble start after a newer stop failed would leave the motor running.
+        l.pending_out_len = 0;
         if (status != ERROR_CODE_SUCCESS) {
             loge("platform: output report failed, status %#x\n", status);
             return false;
         }
-        l.pending_out_len = 0;
         return true;
     }
     return false;

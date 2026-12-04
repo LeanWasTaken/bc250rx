@@ -118,6 +118,10 @@ def main():
                 age = struct.unpack_from("<H", p, tail + 1)[0]
                 age_s = "never" if age == 0xFFFF else ("%d s" % age if age < 0xFFFE else ">= %d s" % age)
                 print("battery source %s  age %s" % (src, age_s))
+            # Device-info reader counters follow when capability bit 2 is set.
+            if len(p) >= tail + 7:
+                resets, refused = struct.unpack_from("<HH", p, tail + 3)
+                print("device-info reader resets %d  refused %d" % (resets, refused))
         finally:
             fcntl.ioctl(fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", IFACE))
     finally:

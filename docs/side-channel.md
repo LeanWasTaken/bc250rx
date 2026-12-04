@@ -55,7 +55,7 @@ Any other request type is answered with ERROR carrying that type.
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 1 | `proto`, currently 1 |
-| 1 | 4 | capabilities, `u32`; bit 0 = STATUS supported, bit 1 = STATUS carries battery detail |
+| 1 | 4 | capabilities, `u32`; bit 0 = STATUS supported, bit 1 = STATUS carries battery detail, bit 2 = STATUS carries device-info reader counters |
 | 5 | 0..32 | firmware version, ASCII, not terminated (the rest of the payload) |
 
 The firmware version is `git describe --tags --always` plus `-dirty` when
@@ -76,6 +76,8 @@ git checkout). It is cut to 32 bytes by shortening the describe part, so the
 | 11 | 7*n | per slot: 6-byte address (most significant byte first), family `u8` |
 | 11+7*n | 1 | power source: `0` unknown, `1` battery, `2` USB/charging (capability bit 1) |
 | 12+7*n | 2 | battery age in seconds, `u16` little-endian (capability bit 1) |
+| 14+7*n | 2 | device-info reader resets, `u16` little-endian (capability bit 2) |
+| 16+7*n | 2 | device-info queries refused, `u16` little-endian (capability bit 2) |
 
 Power status values: `0` disabled (built without `BC250_POWER_CONTROL`),
 `1` unknown, `2` off, `3` on, `4` pulsing, `5` confirming, `6` fault.
@@ -94,11 +96,21 @@ For Xbox Series the level comes from the BLE Battery Service (BAS) and may
 be coarse, and the power source is always `0` (unknown) because BAS carries
 none. The source field exists for controllers that report it.
 
+The two counters (capability bit 2) count since boot and saturate at
+`0xFFFF`. BTstack has a single Device Information Service reader that a
+connection lost mid-query can leave held, after which every new connection
+stalls before HID setup until Bluepad32's 20 s timeout disconnects it.
+Resets counts the times the receiver freed such a reader before a query, so
+a non-zero value means that failure was about to happen and was avoided.
+Refused counts the queries BTstack still declined. A non-zero value with a
+controller that will not connect points to a cause other than the one
+handled.
+
 The slot list is the remembered controllers in storage order. Only the
 address and family are reported; link keys and other bond data are never
 included.
 
-The largest STATUS frame is 46 bytes.
+The largest STATUS frame is 50 bytes.
 
 ## Versioning
 

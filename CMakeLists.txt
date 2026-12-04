@@ -63,6 +63,7 @@ add_executable(bc250_receiver
     src/board/board.cpp
     src/core/battery.cpp
     src/core/battery_poll.cpp
+    src/core/info_reader_guard.cpp
     src/core/pairing_slots.cpp
     src/core/pairing_window.cpp
     src/core/power_policy.cpp
@@ -86,6 +87,9 @@ target_include_directories(bc250_receiver SYSTEM PRIVATE
     ${BLUEPAD32_ROOT}/src/components/bluepad32/include
 )
 target_compile_options(bc250_receiver PRIVATE -Wall -Wextra -Werror)
+# Bluepad32's Device Information query goes through platform.cpp, which frees
+# BTstack's single reader when a lost connection left it held.
+target_link_options(bc250_receiver PRIVATE -Wl,--wrap=device_information_service_client_query)
 
 target_link_libraries(bc250_receiver PRIVATE
     pico_stdlib

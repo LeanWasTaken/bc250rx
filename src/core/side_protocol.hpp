@@ -29,6 +29,8 @@ inline constexpr uint8_t kError = 0xff;
 inline constexpr uint32_t kCapStatus = 1u << 0;
 // STATUS carries power_source and battery_age_s after the slot list.
 inline constexpr uint32_t kCapBatteryDetail = 1u << 1;
+// STATUS carries the Device Information reader counters after battery_age_s.
+inline constexpr uint32_t kCapInfoReader = 1u << 2;
 
 inline constexpr uint8_t kBatteryUnknown = 0xff;
 // battery_age_s is seconds since the last battery update, saturating here;
@@ -54,6 +56,8 @@ struct StatusView {
     std::span<const Slot> slots;  // at most PairingSlots::kMax
     uint8_t power_source = 0;     // PowerSource value; 0 unknown
     uint16_t battery_age_s = kBatteryAgeNever;
+    uint16_t info_resets = 0;   // stuck DIS reader freed (InfoReaderGuard)
+    uint16_t info_refused = 0;  // DIS queries BTstack refused
 };
 
 // Seconds since `last_update_ms` for the wire field, saturating at kBatteryAgeMax.
@@ -80,7 +84,7 @@ std::vector<uint8_t> handle_request(std::span<const uint8_t> packet, std::string
     }
     switch (frame->type) {
         case kHelloRequest:
-            return encode_hello(kCapStatus | kCapBatteryDetail, firmware_version);
+            return encode_hello(kCapStatus | kCapBatteryDetail | kCapInfoReader, firmware_version);
         case kStatusRequest:
             return encode_status(status());
         default:

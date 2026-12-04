@@ -52,7 +52,7 @@ TEST(status_v1_prefix_unchanged) {
     }
     StatusView v4{1, 0, 87, 6, addr(0x99), slots};
     const auto out4 = encode_status(v4);
-    std::vector<uint8_t> want = {0xbc, 0x01, 0x82, 11 + 28 + 3, 1, 0, 87, 6, 0xc0, 0xff, 0xee, 0, 0, 0x99, 4};
+    std::vector<uint8_t> want = {0xbc, 0x01, 0x82, 11 + 28 + 7, 1, 0, 87, 6, 0xc0, 0xff, 0xee, 0, 0, 0x99, 4};
     for (uint8_t i = 1; i <= 4; ++i) {
         const std::vector<uint8_t> s = {0xc0, 0xff, 0xee, 0, 0, i, 1};
         want.insert(want.end(), s.begin(), s.end());
@@ -63,27 +63,37 @@ TEST(status_v1_prefix_unchanged) {
 TEST(status_appends_battery_detail) {
     StatusView v{1, 1, 70, 3, addr(0x99), {}, 2, 0x1234};
     const auto out = encode_status(v);
-    CHECK_EQ(out.size(), size_t{4 + 11 + 3});
-    CHECK_EQ(out[3], uint8_t{14});
-    CHECK_EQ(std::vector<uint8_t>(out.end() - 3, out.end()), bytes({2, 0x34, 0x12}));
+    CHECK_EQ(out.size(), size_t{4 + 11 + 3 + 4});
+    CHECK_EQ(out[3], uint8_t{18});
+    CHECK_EQ(std::vector<uint8_t>(out.begin() + 15, out.begin() + 18), bytes({2, 0x34, 0x12}));
+}
+
+TEST(status_appends_info_reader_counters) {
+    StatusView v{1, 1, 70, 3, addr(0x99), {}, 2, 0x1234};
+    v.info_resets = 0x0102;
+    v.info_refused = 0xa0b0;
+    const auto out = encode_status(v);
+    CHECK_EQ(std::vector<uint8_t>(out.end() - 4, out.end()), bytes({0x02, 0x01, 0xb0, 0xa0}));
+    const auto empty = encode_status(StatusView{});
+    CHECK_EQ(std::vector<uint8_t>(empty.end() - 4, empty.end()), bytes({0, 0, 0, 0}));
 }
 
 TEST(status_unknown_battery) {
     const auto out = encode_status(StatusView{});
     CHECK_EQ(out[6], uint8_t{0xff});
-    CHECK_EQ(std::vector<uint8_t>(out.end() - 3, out.end()), bytes({0x00, 0xff, 0xff}));
+    CHECK_EQ(std::vector<uint8_t>(out.begin() + 15, out.begin() + 18), bytes({0x00, 0xff, 0xff}));
 }
 
 TEST(hello_advertises_battery_capability) {
     const auto f = handle_request(bytes({0xbc, 0x01, 0x01, 0}), "fw", []() { return StatusView{}; });
-    CHECK_EQ(std::vector<uint8_t>(f.begin() + 5, f.begin() + 9), bytes({0x03, 0, 0, 0}));
-    CHECK_EQ(kCapStatus | kCapBatteryDetail, uint32_t{3});
+    CHECK_EQ(std::vector<uint8_t>(f.begin() + 5, f.begin() + 9), bytes({0x07, 0, 0, 0}));
+    CHECK_EQ(kCapStatus | kCapBatteryDetail | kCapInfoReader, uint32_t{7});
 }
 
 TEST(status_never_exceeds_max_frame_for_max_slots) {
     std::vector<Slot> slots(4, Slot{addr(1), Family::xbox_series, 0xdeadbeef});
     StatusView v{1, 1, 50, 3, addr(9), slots};
-    CHECK_EQ(encode_status(v).size(), size_t{46});
+    CHECK_EQ(encode_status(v).size(), size_t{50});
     CHECK(encode_status(v).size() <= kMaxFrame);
 }
 
@@ -119,7 +129,7 @@ TEST(handle_replies_to_hello_and_status) {
         return StatusView{1, 1, 40, 3, addr(1), {}};
     };
     const auto hello = handle_request(bytes({0xbc, 0x01, 0x01, 0}), "fw", get);
-    CHECK_EQ(hello, encode_hello(kCapStatus | kCapBatteryDetail, "fw"));
+    CHECK_EQ(hello, encode_hello(kCapStatus | kCapBatteryDetail | kCapInfoReader, "fw"));
     CHECK_EQ(status_calls, 0);
     const auto st = handle_request(bytes({0xbc, 0x01, 0x02, 0}), "fw", get);
     CHECK_EQ(st, encode_status(StatusView{1, 1, 40, 3, addr(1), {}}));
@@ -141,7 +151,7 @@ TEST(status_carries_slot_addresses_and_families_only) {
     // 7 bytes per slot: a link key (16 bytes) cannot fit, and Slot has none.
     std::vector<Slot> slots{Slot{addr(5), Family::xbox_series, 1}};
     const auto out = encode_status(StatusView{1, 1, 1, 3, addr(9), slots});
-    CHECK_EQ(out.size(), size_t{4 + 11 + 7 + 3});
+    CHECK_EQ(out.size(), size_t{4 + 11 + 7 + 3 + 4});
 }
 
 TEST(battery_age_is_whole_seconds_and_saturates) {

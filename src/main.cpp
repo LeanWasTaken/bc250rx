@@ -129,6 +129,9 @@ bc250::side::StatusView side_status() {
     v.power = static_cast<uint8_t>(g_power.status());
     v.local_addr = bt::local_address();
     v.slots = bt::slots();
+    const auto info = bt::info_reader_counters();
+    v.info_resets = info.resets;
+    v.info_refused = info.refused;
     return v;
 }
 

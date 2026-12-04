@@ -9,6 +9,7 @@
 #include "board/board.hpp"
 #include "core/battery.hpp"
 #include "core/battery_poll.hpp"
+#include "core/info_reader_guard.hpp"
 #include "core/pairing_slots.hpp"
 #include "core/pairing_window.hpp"
 
@@ -259,6 +260,32 @@ bool queue_pending(const bc250::BtAddr& addr, bool admit) {
     return false;
 }
 
+// Bluepad32 queries the Device Information Service after encryption and
+// starts HID setup only when that query is done. See InfoReaderGuard for how
+// BTstack's single DIS client gets stuck on a lost connection.
+bc250::InfoReaderGuard g_info_reader;
+btstack_packet_handler_t g_info_handler = nullptr;  // Bluepad32's DIS handler
+btstack_packet_callback_registration_t g_hci_registration;
+
+void on_info_event(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
+    if (packet_type == HCI_EVENT_PACKET && hci_event_packet_get_type(packet) == HCI_EVENT_GATTSERVICE_META &&
+        hci_event_gattservice_meta_get_subevent_code(packet) == GATTSERVICE_SUBEVENT_DEVICE_INFORMATION_DONE) {
+        g_info_reader.on_done(gattservice_subevent_device_information_done_get_con_handle(packet));
+    }
+    if (g_info_handler != nullptr) {
+        g_info_handler(packet_type, channel, packet, size);
+    }
+}
+
+// Sees every disconnect, including links that drop before Bluepad32 reports
+// the device as connected to the platform.
+void on_hci_event(uint8_t packet_type, uint16_t, uint8_t* packet, uint16_t) {
+    if (packet_type == HCI_EVENT_PACKET && hci_event_packet_get_type(packet) == HCI_EVENT_DISCONNECTION_COMPLETE &&
+        hci_event_disconnection_complete_get_status(packet) == ERROR_CODE_SUCCESS) {
+        g_info_reader.on_disconnect(hci_event_disconnection_complete_get_connection_handle(packet));
+    }
+}
+
 unsigned g_discovered = 0;
 bool g_init_complete = false;
 int g_connected_sessions = 0;
@@ -507,6 +534,8 @@ void on_init_complete() {
     gap_local_bd_addr(addr);
     logi("platform: BTstack up, local address %s\n", bd_addr_to_str(addr));
     battery_service_client_init();
+    g_hci_registration.callback = on_hci_event;
+    hci_add_event_handler(&g_hci_registration);
     load_slots();
     uni_bt_start_scanning_and_autoconnect_unsafe();
     btstack_run_loop_set_timer_handler(&g_poll_timer, poll);
@@ -604,6 +633,35 @@ void on_oob_event(uni_platform_oob_event_t event, void*) { logi("oob event %d\n"
 
 }  // namespace
 
+}  // namespace bt
+
+// Linked with -Wl,--wrap=device_information_service_client_query, so
+// Bluepad32's call lands here. A reader still held by a disconnected link is
+// freed first; device_information_service_client_init() only resets the
+// client's own fields, and the GATT context that queued it was freed with the
+// link (gatt_client.c, disconnection complete), so nothing still points at it.
+extern "C" uint8_t __real_device_information_service_client_query(hci_con_handle_t con_handle,
+                                                                  btstack_packet_handler_t handler);
+
+extern "C" uint8_t __wrap_device_information_service_client_query(hci_con_handle_t con_handle,
+                                                                  btstack_packet_handler_t handler) {
+    using bt::g_info_reader;
+    if (g_info_reader.needs_reset()) {
+        logi("platform: freeing device information reader held by a lost connection\n");
+        device_information_service_client_init();
+        g_info_reader.on_reset();
+    }
+    bt::g_info_handler = handler;
+    const uint8_t status = __real_device_information_service_client_query(con_handle, bt::on_info_event);
+    g_info_reader.on_query(con_handle, status == ERROR_CODE_SUCCESS);
+    if (status != ERROR_CODE_SUCCESS) {
+        loge("platform: device information query refused, status %#x\n", status);
+    }
+    return status;
+}
+
+namespace bt {
+
 bool pop_event(Event& out) {
     const uint32_t tail = g_tail.load(std::memory_order_relaxed);
     if (tail == g_head.load(std::memory_order_acquire)) {
@@ -652,6 +710,8 @@ bc250::BtAddr local_address() {
     }
     return out;
 }
+
+InfoReaderCounters info_reader_counters() { return {g_info_reader.resets(), g_info_reader.refused()}; }
 
 void platform_register() {
     static uni_platform platform = {};

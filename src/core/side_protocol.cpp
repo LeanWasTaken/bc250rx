@@ -41,7 +41,7 @@ std::vector<uint8_t> encode_hello(uint32_t capabilities, std::string_view firmwa
 
 std::vector<uint8_t> encode_status(const StatusView& s) {
     const size_t count = std::min(s.slots.size(), PairingSlots::kMax);
-    auto out = start(kStatusReply, 11 + 7 * count + 3);
+    auto out = start(kStatusReply, 11 + 7 * count + 3 + 4);
     out.push_back(s.family);
     out.push_back(s.connected);
     out.push_back(s.battery);
@@ -55,6 +55,10 @@ std::vector<uint8_t> encode_status(const StatusView& s) {
     out.push_back(s.power_source);
     out.push_back(static_cast<uint8_t>(s.battery_age_s));
     out.push_back(static_cast<uint8_t>(s.battery_age_s >> 8));
+    out.push_back(static_cast<uint8_t>(s.info_resets));
+    out.push_back(static_cast<uint8_t>(s.info_resets >> 8));
+    out.push_back(static_cast<uint8_t>(s.info_refused));
+    out.push_back(static_cast<uint8_t>(s.info_refused >> 8));
     return out;
 }
 

@@ -58,6 +58,12 @@ bool send_output(uint32_t session, std::span<const uint8_t> report);
 std::span<const bc250::Slot> slots();
 // This adapter's Bluetooth address (zeros until BTstack is up).
 bc250::BtAddr local_address();
+// Device Information reader counters: stuck readers freed, refused queries.
+struct InfoReaderCounters {
+    uint16_t resets = 0;
+    uint16_t refused = 0;
+};
+InfoReaderCounters info_reader_counters();
 // Logs the local Bluetooth address and discovery counters.
 void log_status();
 

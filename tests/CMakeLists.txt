@@ -98,3 +98,11 @@ add_executable(battery_poll_test
 target_include_directories(battery_poll_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
 target_compile_options(battery_poll_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME battery_poll COMMAND battery_poll_test)
+
+add_executable(info_reader_guard_test
+    info_reader_guard_test.cpp
+    ../src/core/info_reader_guard.cpp
+)
+target_include_directories(info_reader_guard_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(info_reader_guard_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME info_reader_guard COMMAND info_reader_guard_test)

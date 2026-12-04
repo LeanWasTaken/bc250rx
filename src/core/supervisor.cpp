@@ -6,6 +6,12 @@ namespace bc250 {
 
 void Supervisor::on_connected(uint32_t session, Family family) {
     if (active_ != 0) {
+        // The replaced controller stays connected, so a motor the host left
+        // running would keep going. Tell it to stop while family_ still names it.
+        if (active_ != session && family_ == Family::xbox_series) {
+            const auto stop = xbox::ble_rumble_stop();
+            io_.bt_send(active_, stop);
+        }
         on_disconnected(active_);
     }
     active_ = session;

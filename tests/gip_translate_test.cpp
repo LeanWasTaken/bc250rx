@@ -203,3 +203,9 @@ TEST(rumble_clamps_and_rejects) {
     in.resize(12);
     CHECK(!ble_rumble_from_gip(in).has_value());
 }
+
+TEST(rumble_stop_payload) {
+    // All four motors addressed, every magnitude and timing field zero.
+    const std::array<uint8_t, 9> want{0x03, 0x0f, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(ble_rumble_stop() == want);
+}

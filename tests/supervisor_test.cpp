@@ -234,6 +234,35 @@ TEST(rumble_never_reaches_a_replaced_session) {
     CHECK(r.bt.size() == 1 && r.bt[0].first == 8);
 }
 
+TEST(replaced_session_gets_rumble_stop) {
+    Rig r;
+    r.sup.on_connected(7, Family::xbox_series);
+    r.bt.clear();
+    r.sup.on_connected(8, Family::xbox_series);
+    // The old controller is still connected, so it is told to stop before the
+    // role moves; nothing is sent to the new one.
+    CHECK_EQ(r.bt.size(), size_t{1});
+    if (r.bt.size() == 1) {
+        const auto stop = xbox::ble_rumble_stop();
+        CHECK_EQ(r.bt[0].first, uint32_t{7});
+        CHECK(r.bt[0].second == Bytes(stop.begin(), stop.end()));
+    }
+}
+
+TEST(disconnect_sends_no_rumble_stop) {
+    Rig r;
+    r.sup.on_connected(7, Family::xbox_series);
+    r.sup.on_disconnected(7);
+    r.sup.on_connected(8, Family::xbox_series);
+    CHECK(r.bt.empty());
+}
+
+TEST(first_connect_with_no_active_session_sends_none) {
+    Rig r;
+    r.sup.on_connected(7, Family::xbox_series);
+    CHECK(r.bt.empty());
+}
+
 TEST(non_rumble_host_packets_are_not_forwarded) {
     Rig r;
     r.sup.on_connected(7, Family::xbox_series);

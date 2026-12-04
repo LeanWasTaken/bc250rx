@@ -143,4 +143,6 @@ std::optional<std::array<uint8_t, 9>> ble_rumble_from_gip(std::span<const uint8_
                                   p[12]};
 }
 
+std::array<uint8_t, 9> ble_rumble_stop() { return {0x03, 0x0f, 0, 0, 0, 0, 0, 0, 0}; }
+
 }  // namespace bc250::xbox

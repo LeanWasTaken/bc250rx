@@ -28,4 +28,9 @@ std::array<uint8_t, 6> gip_guide_packet(bool pressed, uint8_t seq);
 // Host GIP rumble (0x09) to BLE rumble output payload (0x03 ...).
 std::optional<std::array<uint8_t, 9>> ble_rumble_from_gip(std::span<const uint8_t> packet);
 
+// BLE rumble output payload (0x03 ...) that stops all four motors: every
+// actuator addressed, magnitudes and timing zero. Same shape as the payload
+// above, for a controller that is still connected but no longer the active one.
+std::array<uint8_t, 9> ble_rumble_stop();
+
 }  // namespace bc250::xbox

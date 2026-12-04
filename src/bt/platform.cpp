@@ -97,6 +97,13 @@ struct Link {
     bc250::BatteryPoll battery{kBatteryIntervalMs};
 };
 std::array<Link, CONFIG_BLUEPAD32_MAX_DEVICES> g_links;
+// Every ready link runs its own GATT, HIDS and Battery Service client. A pool
+// smaller than the link count starves the newest (active) controller of a
+// battery reading while an older idle one holds the client.
+static_assert(MAX_NR_BATTERY_SERVICE_CLIENTS >= CONFIG_BLUEPAD32_MAX_DEVICES, "one battery client per link");
+static_assert(MAX_NR_GATT_CLIENTS >= CONFIG_BLUEPAD32_MAX_DEVICES, "one GATT client per link");
+static_assert(MAX_NR_HIDS_HOSTS >= CONFIG_BLUEPAD32_MAX_DEVICES, "one HIDS host per link");
+static_assert(MAX_NR_HCI_CONNECTIONS >= CONFIG_BLUEPAD32_MAX_DEVICES, "one HCI connection per link");
 uint32_t g_next_session = 1;
 
 Link* link_for(const uni_hid_device_t* d) {

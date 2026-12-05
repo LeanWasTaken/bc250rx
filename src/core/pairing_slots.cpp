@@ -131,6 +131,40 @@ bool admit_discovery(const BtAddr& addr, bool window_open, const PairingSlots& s
     return window_open || slots.contains(addr);
 }
 
+void ReconnectHold::hold(const BtAddr& addr, uint32_t now_ms) {
+    Entry* target = nullptr;
+    for (Entry& e : entries_) {
+        if (e.used && e.addr == addr) {
+            target = &e;
+            break;
+        }
+    }
+    for (Entry& e : entries_) {
+        if (target == nullptr && !e.used) {
+            target = &e;
+        }
+    }
+    if (target == nullptr) {
+        // Oldest by elapsed time, which stays correct across the counter wrap.
+        target = &entries_[0];
+        for (Entry& e : entries_) {
+            if (now_ms - e.since_ms > now_ms - target->since_ms) {
+                target = &e;
+            }
+        }
+    }
+    *target = Entry{addr, now_ms, true};
+}
+
+bool ReconnectHold::held(const BtAddr& addr, uint32_t now_ms) const {
+    for (const Entry& e : entries_) {
+        if (e.used && e.addr == addr) {
+            return now_ms - e.since_ms < kHoldMs;
+        }
+    }
+    return false;
+}
+
 ScanMode scan_mode(bool window_open, int connected_sessions) {
     return window_open || connected_sessions == 0 ? ScanMode::full : ScanMode::background;
 }

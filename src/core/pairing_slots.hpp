@@ -67,6 +67,28 @@ bool is_resolvable_private(const BtAddr& addr);
 // True when addr is already bonded or the pairing window is open.
 bool admit_discovery(const BtAddr& addr, bool window_open, const PairingSlots& slots);
 
+// Controllers recently dropped by a takeover. A dropped controller that is
+// still on goes back to reconnecting (an Xbox advertises, a DualSense pages),
+// and as a bonded controller it would be admitted and take control straight
+// back, so it is refused for kHoldMs. One entry per bond slot; a full table
+// replaces the oldest hold.
+class ReconnectHold {
+public:
+    static constexpr uint32_t kHoldMs = 60000;
+    static constexpr size_t kCapacity = 4;
+
+    void hold(const BtAddr& addr, uint32_t now_ms);
+    bool held(const BtAddr& addr, uint32_t now_ms) const;
+
+private:
+    struct Entry {
+        BtAddr addr{};
+        uint32_t since_ms = 0;
+        bool used = false;
+    };
+    std::array<Entry, kCapacity> entries_{};
+};
+
 // Which scan to run. The radio is shared: Bluepad32's 100 % duty LE scan plus
 // periodic classic inquiry beside a connected DualSense held its link to one
 // report per 30 ms scan window.

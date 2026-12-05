@@ -46,6 +46,7 @@ struct Rig {
             hid.emplace_back(p.begin(), p.end());
             return true;
         },
+        [](uint32_t) {},
     }};
 
     void connect(uint32_t session = 1) {

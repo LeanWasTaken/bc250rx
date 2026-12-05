@@ -35,6 +35,7 @@ constexpr uint8_t kBleGuide = 0x10;  // byte 15 bit 4
 struct Rig {
     std::vector<Bytes> usb;
     std::vector<std::pair<uint32_t, Bytes>> bt;
+    std::vector<uint32_t> dropped;
     bool usb_ok = true;
     Supervisor sup{Supervisor::Io{
         [this](std::span<const uint8_t> p) {
@@ -46,6 +47,11 @@ struct Rig {
         },
         [this](uint32_t session, std::span<const uint8_t> p) { bt.emplace_back(session, Bytes(p.begin(), p.end())); },
         [](std::span<const uint8_t>) { return false; },  // no HID interface on the Series identity
+        [this](uint32_t session) {
+            // The stop must already have gone out on the link being dropped.
+            CHECK(!bt.empty() && bt.back().first == session);
+            dropped.push_back(session);
+        },
     }};
 
     void connect(uint32_t session = 1) {
@@ -248,6 +254,30 @@ TEST(replaced_session_gets_rumble_stop) {
         CHECK_EQ(r.bt[0].first, uint32_t{7});
         CHECK(r.bt[0].second == Bytes(stop.begin(), stop.end()));
     }
+}
+
+// Only one controller drives input, so a replaced one is dropped rather than
+// left connected and idle (its link and reports cost radio time and battery).
+TEST(replaced_session_is_disconnected_after_its_stop) {
+    Rig r;
+    r.sup.on_connected(7, Family::xbox_series);
+    r.sup.on_connected(8, Family::xbox_series);
+    CHECK(r.dropped == std::vector<uint32_t>{7});
+}
+
+TEST(a_controller_that_disconnects_itself_is_not_dropped_again) {
+    Rig r;
+    r.sup.on_connected(7, Family::xbox_series);
+    r.sup.on_disconnected(7);
+    r.sup.on_connected(8, Family::xbox_series);
+    CHECK(r.dropped.empty());
+}
+
+TEST(same_session_ready_again_is_not_dropped) {
+    Rig r;
+    r.sup.on_connected(7, Family::xbox_series);
+    r.sup.on_connected(7, Family::xbox_series);
+    CHECK(r.dropped.empty());
 }
 
 TEST(disconnect_sends_no_rumble_stop) {

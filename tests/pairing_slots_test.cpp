@@ -224,3 +224,43 @@ TEST(resolvable_private_address_has_top_bits_01) {
     CHECK(!is_resolvable_private(BtAddr{0x00, 0, 0, 0, 0, 0}));
     CHECK(!is_resolvable_private(BtAddr{0x80, 0, 0, 0, 0, 0}));  // non-resolvable random
 }
+
+TEST(reconnect_hold_refuses_a_dropped_controller_for_its_duration) {
+    ReconnectHold hold;
+    CHECK(!hold.held(addr(1), 0));
+    hold.hold(addr(1), 1000);
+    CHECK(hold.held(addr(1), 1000));
+    CHECK(hold.held(addr(1), 1000 + ReconnectHold::kHoldMs - 1));
+    CHECK(!hold.held(addr(1), 1000 + ReconnectHold::kHoldMs));
+    CHECK(!hold.held(addr(2), 1000));
+}
+
+TEST(reconnect_hold_survives_the_millisecond_counter_wrapping) {
+    ReconnectHold hold;
+    const uint32_t start = 0xffffffffu - 10;
+    hold.hold(addr(1), start);
+    CHECK(hold.held(addr(1), start + 100));  // wrapped past zero
+    CHECK(!hold.held(addr(1), start + ReconnectHold::kHoldMs));
+}
+
+TEST(reconnect_hold_keeps_several_and_renews_one) {
+    ReconnectHold hold;
+    hold.hold(addr(1), 0);
+    hold.hold(addr(2), 10);
+    CHECK(hold.held(addr(1), 20));
+    CHECK(hold.held(addr(2), 20));
+    hold.hold(addr(1), 5000);  // dropped again: the hold starts over
+    CHECK(hold.held(addr(1), 5000 + ReconnectHold::kHoldMs - 1));
+    CHECK(!hold.held(addr(2), 10 + ReconnectHold::kHoldMs));
+}
+
+TEST(reconnect_hold_replaces_the_oldest_when_full) {
+    ReconnectHold hold;
+    for (uint8_t i = 0; i < ReconnectHold::kCapacity; ++i) {
+        hold.hold(addr(i), i);
+    }
+    hold.hold(addr(99), 100);
+    CHECK(!hold.held(addr(0), 100));
+    CHECK(hold.held(addr(1), 100));
+    CHECK(hold.held(addr(99), 100));
+}

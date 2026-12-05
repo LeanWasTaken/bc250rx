@@ -69,6 +69,7 @@ bc250::Supervisor g_supervisor{bc250::Supervisor::Io{
     [](std::span<const uint8_t> packet) { return bc250::usb::gip_send(packet); },
     [](uint32_t session, std::span<const uint8_t> report) { bt::send_output(session, report); },
     [](std::span<const uint8_t> report) { return bc250::usb::hid_send(report); },
+    [](uint32_t session) { bt::disconnect(session); },
 }};
 
 // The presented USB identity and the record of it kept in flash (BTstack's

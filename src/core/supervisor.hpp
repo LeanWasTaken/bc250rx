@@ -34,11 +34,15 @@ public:
         // Queues one input report on the HID IN endpoint; false when it is
         // busy or not configured. The newest state is retried by tick().
         std::function<bool(std::span<const uint8_t>)> hid_send;
+        // Drops a session's Bluetooth link (a controller another one replaced).
+        std::function<void(uint32_t session)> bt_disconnect;
     };
 
     explicit Supervisor(Io io) : io_(std::move(io)) {}
 
-    // A supported controller is ready. Any earlier session is neutralised first.
+    // A supported controller is ready. Any earlier session is neutralised first
+    // and, being another controller, told to stop its motors and disconnected:
+    // only one drives input, and an idle link costs radio time and battery.
     void on_connected(uint32_t session, Family family);
     void on_disconnected(uint32_t session);
     // Reports were dropped upstream, so the state derived so far may be stale.

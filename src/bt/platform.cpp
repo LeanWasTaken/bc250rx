@@ -93,6 +93,7 @@ struct Link {
     uint8_t pending_out_len = 0;
     bool classic = false;  // BR/EDR link (DualSense); BLE otherwise
     bc250::Family family = bc250::Family::none;
+    bc250::BtAddr addr{};  // identity address, set when ready
     bc250::sony::Ds5Features features;  // filled while Bluepad32 sets up a DualSense
     // Buffers BTstack reads output reports from (see write_output).
     std::array<std::array<uint8_t, kOutMax>, 2> stage{};
@@ -540,6 +541,10 @@ constexpr uint16_t kBackgroundScanInterval = 0x400;
 // restarts the scan to apply it) and starts or stops the classic inquiry.
 bc250::ScanSwitch g_scan;
 
+// Controllers a takeover dropped; refused at discovery and at the classic
+// connection request while held.
+bc250::ReconnectHold g_hold;
+
 void update_scanning(bool window_open) {
     const uint32_t now = board::now_ms();
     const auto mode = g_scan.poll(now, bc250::scan_mode(window_open, g_connected_sessions));
@@ -588,7 +593,9 @@ void poll(btstack_timer_source_t* timer) {
 // the pairing window is open. BTstack rejects the rest at the connection
 // request, before any L2CAP channel exists.
 int accept_classic_connection(bd_addr_t addr, hci_link_type_t) {
-    const bool accept = bc250::admit_discovery(to_addr(addr), g_window.open(board::now_ms()), g_slots);
+    const uint32_t now = board::now_ms();
+    const bool accept =
+        bc250::admit_discovery(to_addr(addr), g_window.open(now), g_slots) && !g_hold.held(to_addr(addr), now);
     if (!accept) {
         logi("platform: classic connection from %s refused\n", bd_addr_to_str(addr));
     }
@@ -622,7 +629,9 @@ void on_init_complete() {
 uni_error_t on_device_discovered(bd_addr_t addr, [[maybe_unused]] const char* name, [[maybe_unused]] uint16_t cod,
                                   [[maybe_unused]] uint8_t rssi) {
     ++g_discovered;
-    const bool accept = bc250::admit_discovery(to_addr(addr), g_window.open(board::now_ms()), g_slots);
+    const uint32_t now = board::now_ms();
+    const bool accept =
+        bc250::admit_discovery(to_addr(addr), g_window.open(now), g_slots) && !g_hold.held(to_addr(addr), now);
 #if BC250_DEV_LOG
     // Per-advert lines are dev-only: release stdio blocks on the UART.
     // rssi is the raw Bluepad32 value; higher is stronger.
@@ -710,6 +719,7 @@ uni_error_t on_device_ready(uni_hid_device_t* d) {
         return UNI_ERROR_IGNORE_DEVICE;
     }
     link->family = family;
+    link->addr = addr;
     if (classic) {
         link->bas = Link::Bas::absent;
     }
@@ -808,6 +818,23 @@ bool send_output(uint32_t session, std::span<const uint8_t> report) {
     return false;
 }
 
+
+bool disconnect(uint32_t session) {
+    for (Link& l : g_links) {
+        if (l.dev == nullptr || l.session != session || session == 0) {
+            continue;
+        }
+        if (l.ready) {
+            g_hold.hold(l.addr, board::now_ms());
+        }
+        logi("platform: dropping session %lu\n", static_cast<unsigned long>(session));
+        // Runs on the BTstack run loop; Bluepad32 reports the disconnect
+        // through on_device_disconnected, which frees the link.
+        uni_hid_device_disconnect(l.dev);
+        return true;
+    }
+    return false;
+}
 
 const bc250::sony::Ds5Features* ds5_features(uint32_t session) {
     for (const Link& l : g_links) {

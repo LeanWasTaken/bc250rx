@@ -64,9 +64,11 @@ A bonded controller that has lost its keys may be re-paired without opening
 the window if it presents the same address (Bluepad32 behaviour); this
 requires knowing the bonded address.
 
-With more than one bonded controller connected at once, only the newest
-connection drives input. The others stay connected but idle until they
-reconnect, because this release supports one active controller.
+One controller drives input at a time. When another bonded controller
+connects, it takes over: the previous one is told to stop its motors and is
+disconnected, and its reconnect attempts are refused for 60 seconds so it
+cannot take control straight back. After that it may reconnect and take over
+again.
 
 | LED | Meaning |
 |---|---|

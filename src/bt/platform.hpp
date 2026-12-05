@@ -61,6 +61,10 @@ bool pop_event(Event& out);
 //   Bluepad32 copies it and queues it when the channel is busy.
 bool send_output(uint32_t session, std::span<const uint8_t> report);
 
+// Drops a session's link. A ready one's controller is then refused for
+// ReconnectHold::kHoldMs (core/pairing_slots.hpp). False when unknown.
+bool disconnect(uint32_t session);
+
 // The DualSense feature reports read from a live session's controller during
 // setup; null when the session is unknown. Valid until the next poll.
 const bc250::sony::Ds5Features* ds5_features(uint32_t session);

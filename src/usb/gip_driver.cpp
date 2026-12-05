@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <array>
 
+#include "device/dcd.h"
 #include "device/usbd_pvt.h"
+#include "hardware/sync.h"
 #include "tusb.h"
 #include "usb/gip_link.hpp"
 #include "usb/identity.hpp"
+#include "usb/identity_switch.hpp"
 
 namespace bc250::usb {
 
@@ -26,15 +29,13 @@ struct State {
 
 State g;
 GipLink g_link;
+BusResetFence g_fence;
+bool g_online = true;
 void (*g_mount_handler)(bool) = nullptr;
 // Counts class opens so a reset-and-reopen between two polls is still seen.
 uint32_t g_open_count = 0;
 bool g_reported_mounted = false;
 uint32_t g_reported_open_count = 0;
-
-// TinyUSB asserts that every class driver has an init callback; state is
-// static and handlers may be registered before tud_init(), so it does nothing.
-void gip_init() {}
 
 // The out handler is registered by the application, possibly before tud_init(),
 // so resets keep it.
@@ -44,6 +45,10 @@ void gip_reset(uint8_t) {
     g.out_handler = handler;
     g_link.reset();
 }
+
+// tud_init after an identity switch's tud_deinit starts from a clean driver,
+// like a bus reset (TinyUSB requires a non-null init).
+void gip_init() { gip_reset(0); }
 
 uint16_t gip_open(uint8_t rhport, const tusb_desc_interface_t* itf, uint16_t max_len) {
     if (itf->bInterfaceClass != 0xff || itf->bInterfaceSubClass != 0x47 || itf->bInterfaceProtocol != 0xd0) {
@@ -79,6 +84,10 @@ bool gip_xfer(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t by
         if (result == XFER_RESULT_SUCCESS && g.out_handler != nullptr) {
             g.out_handler(std::span<const uint8_t>(g.out_buf.data(), std::min<uint32_t>(bytes, kPacketMax)));
         }
+        UsbSendGuard guard;
+        if (!guard.clear()) {
+            return true;  // the pending reset reopens the interface, which re-arms OUT
+        }
         return usbd_edpt_xfer(rhport, g.ep_out, g.out_buf.data(), kPacketMax);
     }
     return true;
@@ -98,10 +107,11 @@ const usbd_class_driver_t kGipDriver = {
 }  // namespace
 
 bool gip_send(std::span<const uint8_t> packet) {
-    if (!g.open || packet.empty() || packet.size() > kPacketMax || !tud_mounted()) {
+    if (!usb_online() || !g.open || packet.empty() || packet.size() > kPacketMax || !tud_mounted()) {
         return false;
     }
-    if (!usbd_edpt_claim(0, g.ep_in)) {
+    UsbSendGuard guard;
+    if (!guard.clear() || !usbd_edpt_claim(0, g.ep_in)) {
         return false;
     }
     std::copy(packet.begin(), packet.end(), g.in_buf.begin());
@@ -117,7 +127,7 @@ void gip_set_out_handler(void (*handler)(std::span<const uint8_t>)) { g.out_hand
 void gip_set_mount_handler(void (*handler)(bool)) { g_mount_handler = handler; }
 
 void gip_poll(uint32_t now_ms) {
-    const bool mounted = g.open && tud_mounted();
+    const bool mounted = g.open && usb_online() && tud_mounted();
     if (g_reported_mounted && (!mounted || g_reported_open_count != g_open_count)) {
         g_reported_mounted = false;
         if (g_mount_handler != nullptr) {
@@ -138,9 +148,33 @@ void gip_poll(uint32_t now_ms) {
     }
 }
 
-bool host_active() { return tud_mounted() && !tud_suspended(); }
+bool host_active() { return usb_online() && tud_mounted() && !tud_suspended(); }
+
+void set_usb_online(bool online) { g_online = online; }
+
+bool usb_online() { return g_online && tud_inited(); }
+
+void usb_task() {
+    const uint32_t seen = g_fence.raised();
+    tud_task();
+    g_fence.processed(seen);
+}
+
+UsbSendGuard::UsbSendGuard() : irq_(save_and_disable_interrupts()) {}
+
+UsbSendGuard::~UsbSendGuard() { restore_interrupts(irq_); }
+
+bool UsbSendGuard::clear() const { return usb_online() && g_fence.clear(); }
 
 }  // namespace bc250::usb
+
+// TinyUSB calls this from the USB interrupt for every queued event, after the
+// RP2040 port's reset handling has already cleared the endpoints.
+extern "C" void tud_event_hook_cb(uint8_t, uint32_t eventid, bool) {
+    if (eventid == DCD_EVENT_BUS_RESET) {
+        bc250::usb::g_fence.reset_raised();
+    }
+}
 
 extern "C" const usbd_class_driver_t* usbd_app_driver_get_cb(uint8_t* driver_count) {
     *driver_count = 1;

@@ -81,3 +81,46 @@ TEST(forced_request_is_not_cancelled_by_a_plain_one) {
     s.request(Family::dualsense, 1);
     CHECK(s.switching());
 }
+
+TEST(bus_reset_fence_starts_clear) {
+    BusResetFence f;
+    CHECK(f.clear());
+}
+
+// The reset interrupt has wiped the endpoints; sends wait until a tud_task
+// that started after it has handled the queued reset.
+TEST(bus_reset_fence_holds_sends_until_the_reset_is_processed) {
+    BusResetFence f;
+    const uint32_t before = f.raised();
+    f.reset_raised();
+    CHECK(!f.clear());
+    f.processed(before);  // that tud_task began before the reset
+    CHECK(!f.clear());
+    const uint32_t seen = f.raised();
+    f.processed(seen);
+    CHECK(f.clear());
+}
+
+TEST(bus_reset_during_tud_task_keeps_the_fence_closed) {
+    BusResetFence f;
+    const uint32_t seen = f.raised();
+    f.reset_raised();
+    f.reset_raised();
+    f.processed(seen);
+    CHECK(!f.clear());
+    f.processed(f.raised());
+    CHECK(f.clear());
+}
+
+// The stack is shut down outside the poll (tud_deinit cannot run in interrupt
+// context); presenting and re-initialising before it is down would skip the
+// re-enumeration, so the connect waits for it as well as for kDetachMs.
+TEST(connect_waits_until_the_usb_stack_is_down) {
+    IdentitySwitch s(Family::xbox_series);
+    s.request(Family::dualsense, 0);
+    CHECK(s.poll(0, true, false) == Action::disconnect);
+    CHECK(s.poll(IdentitySwitch::kDetachMs + 50, true, false) == Action::none);
+    CHECK(s.presented() == Family::xbox_series);
+    CHECK(s.poll(IdentitySwitch::kDetachMs + 60, true, true) == Action::connect);
+    CHECK(s.presented() == Family::dualsense);
+}

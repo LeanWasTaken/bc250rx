@@ -14,7 +14,10 @@
 #include "core/power_policy.hpp"
 #include "core/side_protocol.hpp"
 #include "core/supervisor.hpp"
+#include "pico/async_context.h"
 #include "pico/bootrom.h"
+#include "pico/cyw43_arch.h"
+#include "hardware/watchdog.h"
 #include "pico/stdlib.h"
 #include "tusb.h"
 #include "usb/gip_driver.hpp"
@@ -39,6 +42,16 @@ namespace {
 btstack_timer_source_t g_usb_timer;
 
 #if BC250_DEV_LOG
+// Logs the start of every host HID output report (hid-playstation's lightbar,
+// LEDs and rumble): report ID, valid flags, motors.
+void log_hid_out(std::span<const uint8_t> report) {
+    std::printf("hid out (%u):", static_cast<unsigned>(report.size()));
+    for (size_t i = 0; i < report.size() && i < 8; ++i) {
+        std::printf(" %02x", report[i]);
+    }
+    std::printf("\n");
+}
+
 // Logs the start of every host GIP packet (xpad's startup commands, rumble).
 void log_gip_out(std::span<const uint8_t> packet) {
     std::printf("gip out (%u):", static_cast<unsigned>(packet.size()));
@@ -69,6 +82,10 @@ bc250::usb::IdentitySwitch g_switch{bc250::Family::xbox_series};
 bool g_usb_detached = false;
 bool g_configured = false;   // SET_CONFIGURATION seen since the last reset
 bool g_hid_reported = false; // last DualSense mount state given to the supervisor
+constexpr uint32_t kWatchdogMs = 3000;
+// Whether the TinyUSB stack should be initialised. The run loop sets it, the
+// main thread applies it (see apply_usb_state).
+volatile bool g_usb_want_up = true;
 
 const btstack_tlv_t* identity_tlv(void** ctx) {
     const btstack_tlv_t* impl = nullptr;
@@ -136,19 +153,30 @@ void present_for(const bt::Event& e) {
     }
 }
 
+// The switch leaves the bus with tud_deinit, not tud_disconnect. Dropping the
+// pull-up with the USB interrupt live makes the RP2040 port take a bus reset
+// that wipes every non-control endpoint in the interrupt, while TinyUSB still
+// has transfer completions queued from before it; a class driver handling
+// one re-arms a wiped endpoint (cdc_device.c, hid_device.c, vendor_device.c)
+// and panics "ep 00 was already available". tud_deinit masks the
+// interrupt first and discards the queue; tud_init starts from clean state.
 void identity_poll(uint32_t now) {
-    switch (g_switch.poll(now, g_supervisor.drained())) {
+    const bool down = !g_usb_want_up && !tud_inited();
+    switch (g_switch.poll(now, g_supervisor.drained(), down)) {
         case bc250::usb::IdentitySwitch::Action::disconnect:
             g_usb_detached = true;
             g_configured = false;
             g_supervisor.on_usb_mounted(false);
             g_hid_reported = false;
-            tud_disconnect();
+            bc250::usb::set_usb_online(false);
+            g_usb_want_up = false;
             break;
         case bc250::usb::IdentitySwitch::Action::connect:
+            // tud_init pulls up at once, so the descriptors come first.
             bc250::usb::set_presented(g_switch.presented());
             g_usb_detached = false;
-            tud_connect();
+            bc250::usb::set_usb_online(true);
+            g_usb_want_up = true;
             break;
         case bc250::usb::IdentitySwitch::Action::none:
             break;
@@ -320,10 +348,12 @@ void on_gip_out(std::span<const uint8_t> packet) {
 }
 
 // TinyUSB is serviced from the BTstack run loop so USB and Bluetooth callbacks
-// share one execution context.
+// share one execution context. That context is the async context's
+// low-priority interrupt, not thread mode.
 void usb_poll(btstack_timer_source_t* timer) {
     const uint32_t now = board::now_ms();
-    tud_task();
+    watchdog_update();
+    bc250::usb::usb_task();
     drain_bt_events();
     g_supervisor.tick(now);
     identity_poll(now);
@@ -339,9 +369,43 @@ void usb_poll(btstack_timer_source_t* timer) {
 
 btstack_timer_source_t g_status_timer;
 
+// DIAGNOSTIC: the last 4 KiB of log, kept across a watchdog reboot.
+struct CrashLog {
+    uint32_t magic;
+    uint32_t head;
+    char buf[4096];
+};
+CrashLog __uninitialized_ram(g_crash_log);
+char g_prev_log[4096];
+uint32_t g_prev_len = 0;
+bool g_dump_pending = false;
+
+constexpr uint32_t kCrashMagic = 0x4c4f4721;
+
+void crash_log_boot() {
+    // watchdog_enable_caused_reboot: a timeout of our watchdog, not a reboot
+    // the bootrom or picotool made through the watchdog block.
+    if (watchdog_enable_caused_reboot() && g_crash_log.magic == kCrashMagic) {
+        const uint32_t n = sizeof(g_crash_log.buf);
+        for (uint32_t i = 0; i < n; ++i) {
+            g_prev_log[i] = g_crash_log.buf[(g_crash_log.head + i) % n];
+        }
+        g_prev_len = n;
+        g_dump_pending = true;
+    }
+    g_crash_log.magic = kCrashMagic;
+    g_crash_log.head = 0;
+    std::fill(std::begin(g_crash_log.buf), std::end(g_crash_log.buf), '\0');
+}
+
 // Never blocks: output is dropped when no host is listening or the FIFO is full.
 void cdc_out_chars(const char* buf, int len) {
-    if (!tud_cdc_connected()) {
+    for (int i = 0; i < len; ++i) {
+        g_crash_log.buf[g_crash_log.head] = buf[i];
+        g_crash_log.head = (g_crash_log.head + 1) % sizeof(g_crash_log.buf);
+    }
+    bc250::usb::UsbSendGuard guard;
+    if (!guard.clear() || !tud_cdc_connected()) {
         return;
     }
     int offset = 0;
@@ -358,6 +422,23 @@ void cdc_out_chars(const char* buf, int len) {
 stdio_driver_t g_cdc_driver;
 
 void status_poll(btstack_timer_source_t* timer) {
+    if (g_dump_pending && bc250::usb::usb_online() && tud_cdc_connected()) {
+        g_dump_pending = false;
+        std::printf("=== watchdog reboot, log before it ===\n");
+        for (uint32_t i = 0; i < g_prev_len; i += 64) {
+            const uint32_t deadline = board::now_ms() + 100;
+            while (tud_cdc_write_available() < 128 && board::now_ms() < deadline) {
+                watchdog_update();
+                bc250::usb::usb_task();
+            }
+            for (uint32_t j = i; j < i + 64; ++j) {
+                if (g_prev_log[j] != '\0') {
+                    std::putchar(g_prev_log[j]);
+                }
+            }
+        }
+        std::printf("\n=== end ===\n");
+    }
     std::printf("alive t=%lu ms\n", static_cast<unsigned long>(board::now_ms()));
     bt::log_status();
     log_power(" (periodic)");
@@ -389,7 +470,39 @@ extern "C" void tud_cdc_line_coding_cb(uint8_t, cdc_line_coding_t const* coding)
 }
 #endif
 
+namespace {
+
+// tud_deinit removes the USB interrupt handler, which hard-asserts unless it
+// runs in thread mode or the USB interrupt itself (irq.c irq_remove_handler),
+// so the switch only requests it and this runs it from the main thread. The
+// async-context lock keeps usb_poll and every other run-loop callback out
+// meanwhile.
+void apply_usb_state(async_context_t* ctx) {
+    if (g_usb_want_up == tud_inited()) {
+        return;
+    }
+    async_context_acquire_lock_blocking(ctx);
+    if (g_usb_want_up && !tud_inited()) {
+        if (!tud_init(BOARD_TUD_RHPORT)) {
+            // A retry would claim another spin lock (osal queue create) and
+            // usb_poll keeps feeding the watchdog, so restart instead. The new
+            // identity is already in flash, so the restart presents it.
+            watchdog_reboot(0, 0, 0);
+            for (;;) {
+            }
+        }
+    } else if (!g_usb_want_up && tud_inited()) {
+        tud_deinit(BOARD_TUD_RHPORT);
+    }
+    async_context_release_lock(ctx);
+}
+
+}  // namespace
+
 int main() {
+#if BC250_DEV_LOG
+    crash_log_boot();
+#endif
     stdio_init_all();
 #if BC250_DEV_LOG
     g_cdc_driver.out_chars = cdc_out_chars;
@@ -399,7 +512,12 @@ int main() {
 
     bc250::usb::gip_set_out_handler(on_gip_out);
     bc250::usb::side_set_rx_handler(on_side_request);
-    bc250::usb::hid_set_out_handler([](std::span<const uint8_t> report) { g_supervisor.on_hid_out(report); });
+    bc250::usb::hid_set_out_handler([](std::span<const uint8_t> report) {
+#if BC250_DEV_LOG
+        log_hid_out(report);
+#endif
+        g_supervisor.on_hid_out(report);
+    });
     bc250::usb::hid_set_feature_source(feature_report);
     bc250::usb::gip_set_mount_handler([](bool mounted) {
         // While another identity is presented, or the switch has the
@@ -444,6 +562,18 @@ int main() {
     btstack_run_loop_add_timer(&g_status_timer);
 #endif
 
-    btstack_run_loop_execute();
-    return 0;
+    // A stalled run loop reboots into the remembered identity instead of
+    // hanging until replugged. TinyUSB's RP2040 port can still panic when a
+    // host-side bus reset races its class drivers (see BusResetFence). The
+    // longest normal stall is a TLV flash sector write (~400 ms); 3 s leaves
+    // margin. Fed from usb_poll every 1 ms.
+    watchdog_enable(kWatchdogMs, true);
+    // btstack_run_loop_execute() for the async context, plus the USB stack
+    // changes that must run in thread mode.
+    async_context_t* ctx = cyw43_arch_async_context();
+    for (;;) {
+        async_context_poll(ctx);
+        async_context_wait_for_work_ms(ctx, 1);
+        apply_usb_state(ctx);
+    }
 }

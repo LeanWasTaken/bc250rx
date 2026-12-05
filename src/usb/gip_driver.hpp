@@ -34,6 +34,34 @@ void gip_poll(uint32_t now_ms);
 // talking to us. Stays false after an OS shutdown leaves the port suspended.
 bool host_active();
 
+// Whether the application may use TinyUSB at all: set_usb_online(false) goes
+// before tud_deinit, and usb_online() also requires tud_inited(), so setting
+// it true just before the switch's tud_init is safe. While deinitialised
+// TinyUSB keeps the old mount state (_usbd_dev is cleared only by tud_init)
+// and has no endpoint mutex, so any send would reach wiped hardware.
+void set_usb_online(bool online);
+bool usb_online();
+
+// Runs tud_task and records the bus resets it handled. Call instead of
+// tud_task so sends can tell whether a reset is still pending.
+void usb_task();
+
+// Holds every interrupt off for one send, so a bus reset cannot land between
+// clear() and the transfer start. clear() is false while the stack is
+// offline or a bus reset is waiting for usb_task (see BusResetFence): the
+// caller must not start any endpoint transfer then.
+class UsbSendGuard {
+public:
+    UsbSendGuard();
+    ~UsbSendGuard();
+    UsbSendGuard(const UsbSendGuard&) = delete;
+    UsbSendGuard& operator=(const UsbSendGuard&) = delete;
+    bool clear() const;
+
+private:
+    uint32_t irq_;
+};
+
 // Vendor side channel (interface 1, bulk 0x05 OUT / 0x85 IN). One call to
 // side_send queues one chunk of at most 64 bytes; false if it does not fit.
 bool side_send(std::span<const uint8_t> data);

@@ -26,7 +26,7 @@ void IdentitySwitch::request(Family family, uint32_t now_ms, bool force) {
     }
 }
 
-IdentitySwitch::Action IdentitySwitch::poll(uint32_t now_ms, bool drained) {
+IdentitySwitch::Action IdentitySwitch::poll(uint32_t now_ms, bool drained, bool down) {
     switch (state_) {
         case State::idle:
             return Action::none;
@@ -38,7 +38,7 @@ IdentitySwitch::Action IdentitySwitch::poll(uint32_t now_ms, bool drained) {
             since_ms_ = now_ms;
             return Action::disconnect;
         case State::detached:
-            if (now_ms - since_ms_ < kDetachMs) {
+            if (!down || now_ms - since_ms_ < kDetachMs) {
                 return Action::none;
             }
             presented_ = target_;

@@ -15,8 +15,9 @@ bool side_send(std::span<const uint8_t> data) {
     if (data.empty() || data.size() > CFG_TUD_VENDOR_TX_BUFSIZE || !tud_vendor_mounted()) {
         return false;
     }
+    UsbSendGuard guard;
     // All or nothing so a chunk is never split across a full FIFO.
-    if (tud_vendor_write_available() < data.size()) {
+    if (!guard.clear() || tud_vendor_write_available() < data.size()) {
         return false;
     }
     tud_vendor_write(data.data(), static_cast<uint32_t>(data.size()));

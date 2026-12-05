@@ -5,6 +5,7 @@
 
 #include "core/family.hpp"
 #include "tusb.h"
+#include "usb/gip_driver.hpp"
 #include "usb/identity.hpp"
 
 namespace bc250::usb {
@@ -19,6 +20,10 @@ bool hid_mounted() { return tud_mounted() && presented() == Family::dualsense; }
 
 bool hid_send(std::span<const uint8_t> report) {
     if (report.size() < 2 || report.size() > CFG_TUD_HID_EP_BUFSIZE || !hid_mounted() || !tud_hid_ready()) {
+        return false;
+    }
+    UsbSendGuard guard;
+    if (!guard.clear()) {
         return false;
     }
     // tud_hid_report puts the report ID in front of the data.

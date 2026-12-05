@@ -7,6 +7,7 @@ All dependencies are pinned. Do not upgrade them silently.
 | Component | Version | Notes |
 |---|---|---|
 | Arm GNU Toolchain (arm-none-eabi, darwin-arm64) | 14.2.Rel1 (gcc 14.2.1 20241119) | Installed project-local in `.toolchain/arm-gnu-14.2/`. Download: `https://developer.arm.com/-/media/Files/downloads/gnu/14.2.rel1/binrel/arm-gnu-toolchain-14.2.rel1-darwin-arm64-arm-none-eabi.tar.xz`. Archive `arm-gnu-toolchain-14.2.rel1-darwin-arm64-arm-none-eabi.tar.xz`, SHA256 `c7c78ffab9bebfce91d99d3c24da6bf4b81c01e16cf551eb2ff9f25b9e0a3818` (matches Arm's published `.sha256asc`). |
+| Arm GNU Toolchain (arm-none-eabi, x86_64 Linux, used by CI) | 14.2.Rel1 | Download: `https://developer.arm.com/-/media/Files/downloads/gnu/14.2.rel1/binrel/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi.tar.xz`, SHA256 `62a63b981fe391a9cbad7ef51b17e49aeaa3e7b0d029b36ca1e9c3b2a9b78823` (matches Arm's published `.sha256asc`). |
 
 ## Git submodules (`third_party/`)
 

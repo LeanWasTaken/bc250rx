@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cmake -S tests -B build-host && cmake --build build-host -j
+      - name: Test
+        run: ctest --test-dir build-host --output-on-failure
+
+  firmware:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        build: [release, dev]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch pinned submodules
+        run: |
+          git submodule update --init third_party/pico-sdk third_party/bluepad32
+          git -C third_party/pico-sdk submodule update --init lib/tinyusb lib/btstack lib/cyw43-driver lib/lwip
+
+      - name: Cache toolchain
+        id: toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: .toolchain/arm-gnu-14.2
+          key: arm-gnu-toolchain-14.2.rel1-x86_64
+
+      - name: Download toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          archive=arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi.tar.xz
+          curl -fsSL --retry 3 -o "$archive" "https://developer.arm.com/-/media/Files/downloads/gnu/14.2.rel1/binrel/$archive"
+          # SHA-256 from Arm's published $archive.sha256asc; also recorded in THIRD_PARTY.md.
+          echo "62a63b981fe391a9cbad7ef51b17e49aeaa3e7b0d029b36ca1e9c3b2a9b78823  $archive" | sha256sum -c -
+          mkdir -p .toolchain/arm-gnu-14.2
+          tar -xf "$archive" -C .toolchain/arm-gnu-14.2 --strip-components=1
+          rm "$archive"
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DPICO_TOOLCHAIN_PATH="$PWD/.toolchain/arm-gnu-14.2" \
+            -DBC250_DEV_LOG=${{ matrix.build == 'dev' && 'ON' || 'OFF' }}
+          ninja -C build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bc250_receiver-${{ matrix.build }}
+          path: build/bc250_receiver.uf2

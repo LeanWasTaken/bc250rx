@@ -605,7 +605,10 @@ void on_device_connected(uni_hid_device_t* d) {
     *slot = Link{};
     slot->dev = d;
     slot->session = g_next_session++;
-    slot->classic = d->conn.protocol == UNI_BT_CONN_PROTOCOL_BR_EDR;
+    // Bluepad32 marks BLE devices when it creates them (uni_bt_le.c, the
+    // Switch 2 parser) but never sets UNI_BT_CONN_PROTOCOL_BR_EDR: classic
+    // links stay at NONE.
+    slot->classic = d->conn.protocol != UNI_BT_CONN_PROTOCOL_BLE;
     logi("connected %s session %lu\n", bd_addr_to_str(d->conn.btaddr), static_cast<unsigned long>(slot->session));
     push_lifecycle(EventType::connected, slot->session);
 }

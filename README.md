@@ -12,6 +12,12 @@ Bluetooth stack on the host, no pairing dialogs.
 It was built for an AMD BC-250 used as a living-room gaming PC, and can also
 press that machine's power button from the controller.
 
+Coming soon: bc250d, the companion daemon for the BC-250 (GPU governor and
+GDDR6 tuning, monitoring, a Decky plugin), will add Xbox trigger rumble and
+native battery through a takeover mode, remapping, deadzones and profiles,
+status and battery in the UI, firmware updates, pairing, forgetting
+controllers and power-on settings. The receiver works fully without it.
+
 ## Features
 
 - **Native wired identity.** The host sees an Xbox Series controller or a
@@ -41,7 +47,7 @@ press that machine's power button from the controller.
 The DualSense's speaker, headset jack, microphone and HD haptics are not
 carried over Bluetooth by this firmware. Its classic rumble works. Stock `xpad`
 never sends Xbox trigger-motor values, so trigger rumble needs a host program
-that does.
+that does, such as the upcoming bc250d.
 
 ## What you need
 

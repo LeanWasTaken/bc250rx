@@ -7,6 +7,32 @@ if(NOT DEFINED PICO_BOARD)
 endif()
 set(BLUEPAD32_ROOT ${CMAKE_CURRENT_LIST_DIR}/third_party/bluepad32)
 
+# Fixes to the BTstack the pinned SDK carries; each patch's header gives the
+# evidence. Applied to the submodule's working tree (skipped when a reverse
+# check shows it is already there); a patch that fits neither way stops the
+# configure rather than building an unpatched stack. The patched files are
+# configure dependencies, so resetting one re-runs configure, which applies
+# the patch again before anything is compiled.
+find_package(Git REQUIRED)
+set(BC250_BTSTACK_DIR ${PICO_SDK_PATH}/lib/btstack)
+if(NOT EXISTS ${BC250_BTSTACK_DIR}/src/hci.c)
+    message(FATAL_ERROR "${BC250_BTSTACK_DIR} is missing; run: git submodule update --init --recursive")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${BC250_BTSTACK_DIR}/src/hci.c)
+foreach(patch ${CMAKE_CURRENT_LIST_DIR}/patches/btstack-hncp-one-handle.patch)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${patch})
+    execute_process(COMMAND ${GIT_EXECUTABLE} -C ${BC250_BTSTACK_DIR} apply --reverse --check ${patch}
+                    RESULT_VARIABLE already_applied OUTPUT_QUIET ERROR_QUIET)
+    if(NOT already_applied EQUAL 0)
+        execute_process(COMMAND ${GIT_EXECUTABLE} -C ${BC250_BTSTACK_DIR} apply ${patch}
+                        RESULT_VARIABLE apply_result)
+        if(NOT apply_result EQUAL 0)
+            message(FATAL_ERROR "Cannot apply ${patch} to ${BC250_BTSTACK_DIR}")
+        endif()
+        message(STATUS "Applied ${patch}")
+    endif()
+endforeach()
+
 include(pico_sdk_import.cmake)
 
 project(bc250_receiver C CXX ASM)

@@ -1,0 +1,127 @@
+BTstack: one handle per Host Number Of Completed Packets command
+
+Applied by CMakeLists.txt to the BTstack the pinned pico-sdk carries
+(third_party/pico-sdk/lib/btstack at eb0bb8b5ea6d234ccb940313b47f7a5c3b4e20ec).
+
+The Pico W's CYW43439 firmware rejects HCI Host_Number_Of_Completed_Packets
+(opcode 0x0c35) with Invalid HCI Command Parameters (0x12) whenever the
+command lists two connection handles. BTstack puts every connection with
+pending credits into one command, so with a DualSense (classic) and an Xbox
+(LE) connected at once, measured on hardware over ~4 minutes:
+
+  commands with the LE handle only       1072   rejected 0
+  commands with the classic handle only 16180   rejected 0
+  commands with both handles             1341   rejected 1341
+
+BTstack has already cleared the counts by then, so a rejected command loses
+the credits of both links, and each rejection's Command Complete also resets
+BTstack's per-command bookkeeping (hci.c le_active_command_con_handle,
+hci_command_con_handle). With this change, over ~10 minutes with both links
+up: 0 rejected, and per handle the ACL packets received equal the credits
+sent plus those pending.
+
+The change sends one handle per command, taking connections in turn,
+skips connections whose disconnection is complete, never sends an empty
+command, and keeps the credits when the transport refuses the send.
+
+diff --git a/src/hci.c b/src/hci.c
+index bd8ffdb4b..1e5f8f925 100644
+--- a/src/hci.c
++++ b/src/hci.c
+@@ -6455,38 +6455,57 @@ void gap_local_bd_addr(bd_addr_t address_buffer){
+ }
+ 
+ #ifdef ENABLE_HCI_CONTROLLER_TO_HOST_FLOW_CONTROL
++// One handle per Host Number Of Completed Packets command: the CYW43439
++// firmware on the Pico W rejects the command with two handles (Invalid HCI
++// Command Parameters for every one of 1341 two-handle commands; none of 17252
++// single-handle ones), and the credits in a rejected command are lost.
++// Connections are taken in turn so a busy link cannot keep another's credits
++// waiting; host_completed_packets stays set while another connection has
++// credits, so hci_run sends the next one.
++static hci_con_handle_t hci_host_completed_last_handle = HCI_CON_HANDLE_INVALID;
++
+ static void hci_host_num_completed_packets(void){
++    hci_connection_t * first = NULL;
++    hci_connection_t * after_last = NULL;
++    bool passed_last = false;
++    uint16_t pending = 0;
++    btstack_linked_item_t * it;
++    for (it = (btstack_linked_item_t *) hci_stack->connections; it ; it = it->next){
++        hci_connection_t * connection = (hci_connection_t *) it;
++        bool is_last = connection->con_handle == hci_host_completed_last_handle;
++        if (connection->num_packets_completed == 0u){
++            passed_last = passed_last || is_last;
++            continue;
++        }
++        if (connection->state == RECEIVED_DISCONNECTION_COMPLETE){
++            // the handle is gone; crediting it would be rejected
++            connection->num_packets_completed = 0;
++            passed_last = passed_last || is_last;
++            continue;
++        }
++        pending++;
++        if (first == NULL) first = connection;
++        if (passed_last && (after_last == NULL)) after_last = connection;
++        passed_last = passed_last || is_last;
++    }
++    hci_connection_t * chosen = (after_last != NULL) ? after_last : first;
++    if (chosen == NULL){
++        hci_stack->host_completed_packets = 0;
++        return;
++    }
+ 
+     // create packet manually as arrays are not supported and num_commands should not get reduced
+     hci_reserve_packet_buffer();
+     uint8_t * packet = hci_get_outgoing_packet_buffer();
+-
+     uint16_t size = 0;
+-    uint16_t num_handles = 0;
+     packet[size++] = 0x35;
+     packet[size++] = 0x0c;
+-    size++;  // skip param len
+-    size++;  // skip num handles
+-
+-    // add { handle, packets } entries
+-    btstack_linked_item_t * it;
+-    for (it = (btstack_linked_item_t *) hci_stack->connections; it ; it = it->next){
+-        hci_connection_t * connection = (hci_connection_t *) it;
+-        if (connection->num_packets_completed){
+-            little_endian_store_16(packet, size, connection->con_handle);
+-            size += 2;
+-            little_endian_store_16(packet, size, connection->num_packets_completed);
+-            size += 2;
+-            //
+-            num_handles++;
+-            connection->num_packets_completed = 0;
+-        }
+-    }    
+-
+-    packet[2] = size - 3;
+-    packet[3] = num_handles;
+-
+-    hci_stack->host_completed_packets = 0;
++    packet[size++] = 5;  // param len
++    packet[size++] = 1;  // num handles
++    little_endian_store_16(packet, size, chosen->con_handle);
++    size += 2;
++    little_endian_store_16(packet, size, chosen->num_packets_completed);
++    size += 2;
+ 
+     hci_dump_packet(HCI_COMMAND_DATA_PACKET, 0, packet, size);
+     int err = hci_stack->hci_transport->send_packet(HCI_COMMAND_DATA_PACKET, packet, size);
+@@ -6495,7 +6514,13 @@ static void hci_host_num_completed_packets(void){
+     if (err != 0){
+         log_error("Host Completed failed to send, error = %d", err);
+         hci_release_packet_buffer();
+-    } else if (hci_transport_synchronous()){
++        hci_stack->host_completed_packets = 1;  // credits kept for the next hci_run
++        return;
++    }
++    chosen->num_packets_completed = 0;
++    hci_host_completed_last_handle = chosen->con_handle;
++    hci_stack->host_completed_packets = (pending > 1u) ? 1 : 0;
++    if (hci_transport_synchronous()){
+         hci_schedule_transport_packet_sent();
+     }
+ }

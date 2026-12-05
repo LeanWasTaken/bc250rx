@@ -34,6 +34,9 @@ Pico SDK submodules initialised (only these):
 - `src/btstack_config.h`: adapted from `third_party/bluepad32/examples/pico_w/src/btstack_config.h` (itself from pico-examples, BSD-3-Clause), with `MAX_NR_HIDS_HOSTS` as in 5.0.0-beta1.
 - `src/sdkconfig.h`: values from the same example's `sdkconfig.h`.
 - `pico_sdk_import.cmake`: copied from the Pico SDK `external/` directory.
+- `patches/btstack-hncp-one-handle.patch`: a change to BTstack's `src/hci.c`
+  (`hci_host_num_completed_packets`) at the pinned commit above, applied at
+  configure time; the patched file stays under BTstack's terms in the BTstack row.
 - `board::bootsel_pressed()` follows the technique of pico-examples `picoboard/bootsel_button` (BSD-3-Clause).
 
 - The DualSense USB HID report descriptor in `src/usb/identity.cpp` (337 bytes)

@@ -167,6 +167,42 @@ TEST(stranger_accepted_with_window_open) {
     CHECK(admit_discovery(addr(9), true, s));
 }
 
+// The Pico W has one radio: a BLE scan or classic inquiry running beside a
+// connected DualSense left its link one report per 30 ms scan window.
+TEST(full_scan_only_while_idle_or_pairing) {
+    CHECK(scan_mode(false, 0) == ScanMode::full);        // catch a remembered controller reconnecting
+    CHECK(scan_mode(false, 1) == ScanMode::background);  // the connected controller gets the radio
+    CHECK(scan_mode(true, 1) == ScanMode::full);         // pairing window: look for new controllers
+    CHECK(scan_mode(true, 0) == ScanMode::full);
+}
+
+TEST(scan_switch_applies_the_first_mode_at_once) {
+    ScanSwitch s;
+    CHECK(s.poll(0, ScanMode::full) == std::optional<ScanMode>(ScanMode::full));
+    s.done(ScanMode::full, 0, true);
+    CHECK(!s.poll(1, ScanMode::full).has_value());
+}
+
+// BTstack refuses an inquiry start or stop while the previous inquiry command
+// is still in flight, so changes are spaced by kMinGapMs.
+TEST(scan_switch_spaces_changes) {
+    ScanSwitch s;
+    s.done(ScanMode::full, 1000, true);
+    CHECK(!s.poll(1000 + ScanSwitch::kMinGapMs - 1, ScanMode::background).has_value());
+    CHECK(s.poll(1000 + ScanSwitch::kMinGapMs, ScanMode::background) ==
+          std::optional<ScanMode>(ScanMode::background));
+}
+
+TEST(scan_switch_retries_a_refused_change) {
+    ScanSwitch s;
+    s.done(ScanMode::background, 0, true);
+    s.done(ScanMode::full, 500, false);  // inquiry start refused
+    CHECK(!s.poll(500 + ScanSwitch::kMinGapMs - 1, ScanMode::full).has_value());
+    CHECK(s.poll(500 + ScanSwitch::kMinGapMs, ScanMode::full) == std::optional<ScanMode>(ScanMode::full));
+    s.done(ScanMode::full, 600, true);
+    CHECK(!s.poll(10000, ScanMode::full).has_value());
+}
+
 TEST(supported_bluetooth_identities_map_to_families) {
     CHECK(family_for(0x045e, 0x0b13) == Family::xbox_series);
     CHECK(family_for(0x054c, 0x0ce6) == Family::dualsense);

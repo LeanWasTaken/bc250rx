@@ -131,6 +131,27 @@ bool admit_discovery(const BtAddr& addr, bool window_open, const PairingSlots& s
     return window_open || slots.contains(addr);
 }
 
+ScanMode scan_mode(bool window_open, int connected_sessions) {
+    return window_open || connected_sessions == 0 ? ScanMode::full : ScanMode::background;
+}
+
+std::optional<ScanMode> ScanSwitch::poll(uint32_t now_ms, ScanMode wanted) const {
+    if (applied_ == wanted) {
+        return std::nullopt;
+    }
+    if (last_ms_ && now_ms - *last_ms_ < kMinGapMs) {
+        return std::nullopt;
+    }
+    return wanted;
+}
+
+void ScanSwitch::done(ScanMode mode, uint32_t now_ms, bool ok) {
+    last_ms_ = now_ms;
+    if (ok) {
+        applied_ = mode;
+    }
+}
+
 Family family_for(uint16_t vid, uint16_t pid) {
     if (vid == kMicrosoftVid && pid == kSeriesBlePid) {
         return Family::xbox_series;

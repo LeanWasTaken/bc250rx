@@ -525,6 +525,47 @@ void drive_battery(uint32_t now) {
     }
 }
 
+// LE scan timing in 0.625 ms units. Full is Bluepad32's own setting
+// (uni_bt_le.c setup: 30 ms window every 30 ms). Background keeps the 30 ms
+// window, so one window still spans an advertising interval, but repeats it
+// only every 640 ms (BTstack's maximum interval, hci.c gap_set_scan_params):
+// about 5 % of the radio.
+constexpr uint16_t kScanWindow = 48;
+constexpr uint16_t kFullScanInterval = 48;
+constexpr uint16_t kBackgroundScanInterval = 0x400;
+
+// Applies scan_mode(). Bluepad32 starts the LE scan once at init and keeps it
+// running (it resumes it after each LE connection attempt and sets the scan
+// parameters only at setup), so a mode only changes the LE timing (BTstack
+// restarts the scan to apply it) and starts or stops the classic inquiry.
+bc250::ScanSwitch g_scan;
+
+void update_scanning(bool window_open) {
+    const uint32_t now = board::now_ms();
+    const auto mode = g_scan.poll(now, bc250::scan_mode(window_open, g_connected_sessions));
+    if (!mode) {
+        return;
+    }
+    bool ok = true;
+    if (*mode == bc250::ScanMode::full) {
+        gap_set_scan_parameters(0 /* passive */, kFullScanInterval, kScanWindow);
+        ok = gap_inquiry_periodic_start(static_cast<uint8_t>(uni_bt_get_gap_inquiry_length()),
+                                        static_cast<uint16_t>(uni_bt_get_gap_max_periodic_length()),
+                                        static_cast<uint16_t>(uni_bt_get_gap_min_periodic_length())) == 0;
+    } else {
+        gap_set_scan_parameters(0 /* passive */, kBackgroundScanInterval, kScanWindow);
+        // The result is not used. BTstack refuses the stop when no inquiry runs
+        // (nothing to do) or while the start command is in flight, and accepts
+        // it without cancelling while a start is still queued (hci.c
+        // gap_inquiry_stop); in those two cases the inquiry keeps running.
+        // ScanSwitch's spacing keeps a mode change away from the start it
+        // follows, which makes them unlikely, not impossible.
+        gap_inquiry_stop();
+    }
+    g_scan.done(*mode, now, ok);
+    logi("platform: scan %s%s\n", *mode == bc250::ScanMode::full ? "full" : "background", ok ? "" : " refused");
+}
+
 void poll(btstack_timer_source_t* timer) {
     const uint32_t now = board::now_ms();
     const bool was_open = g_window.open(now);
@@ -534,6 +575,7 @@ void poll(btstack_timer_source_t* timer) {
         logi("platform: pairing window %s\n", open ? "opened" : "closed");
     }
     process_pending();
+    update_scanning(open);
     update_led(now, g_window.open(now));
     retry_pending_outputs();
     drive_battery(now);
@@ -568,7 +610,10 @@ void on_init_complete() {
     hci_add_event_handler(&g_hci_registration);
     gap_register_classic_connection_filter(accept_classic_connection);
     load_slots();
+    // Starts Bluepad32's LE scan and periodic inquiry (the full mode).
     uni_bt_start_scanning_and_autoconnect_unsafe();
+    g_scan.done(bc250::ScanMode::full, board::now_ms(), true);
+    update_scanning(g_window.open(board::now_ms()));
     btstack_run_loop_set_timer_handler(&g_poll_timer, poll);
     btstack_run_loop_set_timer(&g_poll_timer, kPollMs);
     btstack_run_loop_add_timer(&g_poll_timer);

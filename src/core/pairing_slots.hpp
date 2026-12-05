@@ -67,6 +67,37 @@ bool is_resolvable_private(const BtAddr& addr);
 // True when addr is already bonded or the pairing window is open.
 bool admit_discovery(const BtAddr& addr, bool window_open, const PairingSlots& slots);
 
+// Which scan to run. The radio is shared: Bluepad32's 100 % duty LE scan plus
+// periodic classic inquiry beside a connected DualSense held its link to one
+// report per 30 ms scan window.
+// - full: classic inquiry and a 100 % duty LE scan, while no controller is
+//   connected or the pairing window is open (finding new controllers).
+// - background: no inquiry and a low-duty LE scan, while a controller is
+//   connected outside the pairing window. A remembered Xbox reconnects only
+//   by advertising (Bluepad32 connects from the advertising report), so it
+//   can still take over; a bonded DualSense pages the receiver and needs no
+//   scan at all.
+enum class ScanMode : uint8_t { full, background };
+ScanMode scan_mode(bool window_open, int connected_sessions);
+
+// When to apply a wanted ScanMode. BTstack refuses an inquiry start or stop
+// while the previous inquiry command is in flight (hci.c
+// gap_inquiry_periodic_start, gap_inquiry_stop), so changes are kMinGapMs
+// apart and a refused one is retried.
+class ScanSwitch {
+public:
+    static constexpr uint32_t kMinGapMs = 100;
+
+    // The mode to apply now, if any.
+    std::optional<ScanMode> poll(uint32_t now_ms, ScanMode wanted) const;
+    // After applying `mode`: `ok` false when BTstack refused it.
+    void done(ScanMode mode, uint32_t now_ms, bool ok);
+
+private:
+    std::optional<ScanMode> applied_;
+    std::optional<uint32_t> last_ms_;
+};
+
 // Family of a supported Bluetooth controller, Family::none for anything else:
 // Xbox Series over BLE (045e:0b13) and DualSense over classic Bluetooth
 // (054c:0ce6). 045e:0b12 is the USB identity this receiver presents to the

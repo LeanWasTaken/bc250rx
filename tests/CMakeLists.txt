@@ -61,6 +61,7 @@ add_test(NAME pairing_window COMMAND pairing_window_test)
 add_executable(supervisor_test
     supervisor_test.cpp
     ../src/core/supervisor.cpp
+    ../src/sony/ds5_translate.cpp
     ../src/xbox/gip_translate.cpp
 )
 target_include_directories(supervisor_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
@@ -113,3 +114,38 @@ add_executable(bootsel_timer_test
 target_include_directories(bootsel_timer_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
 target_compile_options(bootsel_timer_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME bootsel_timer COMMAND bootsel_timer_test)
+
+add_executable(ds5_translate_test
+    ds5_translate_test.cpp
+    ../src/sony/ds5_translate.cpp
+)
+target_include_directories(ds5_translate_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(ds5_translate_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME ds5_translate COMMAND ds5_translate_test)
+
+add_executable(identity_record_test
+    identity_record_test.cpp
+    ../src/core/identity_record.cpp
+    ../src/sony/ds5_features.cpp
+)
+target_include_directories(identity_record_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(identity_record_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME identity_record COMMAND identity_record_test)
+
+add_executable(identity_switch_test
+    identity_switch_test.cpp
+    ../src/usb/identity_switch.cpp
+)
+target_include_directories(identity_switch_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(identity_switch_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME identity_switch COMMAND identity_switch_test)
+
+add_executable(supervisor_ds5_test
+    supervisor_ds5_test.cpp
+    ../src/core/supervisor.cpp
+    ../src/sony/ds5_translate.cpp
+    ../src/xbox/gip_translate.cpp
+)
+target_include_directories(supervisor_ds5_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(supervisor_ds5_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME supervisor_ds5 COMMAND supervisor_ds5_test)

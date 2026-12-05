@@ -36,4 +36,10 @@ Pico SDK submodules initialised (only these):
 - `pico_sdk_import.cmake`: copied from the Pico SDK `external/` directory.
 - `board::bootsel_pressed()` follows the technique of pico-examples `picoboard/bootsel_button` (BSD-3-Clause).
 
+- The DualSense USB HID report descriptor in `src/usb/identity.cpp` (337 bytes)
+  is reproduced as published in awalol/DS5Dongle (`src/usb_descriptors.cpp`,
+  master `5ecd384`), MIT, "Copyright (c) 2026 awalol"; that file carries the
+  TinyUSB-derived notice "The MIT License (MIT) Copyright (c) 2023 HiFiPhile".
+  It describes the real controller's reports; no DS5Dongle code is copied.
+
 No code from GP2040-CE or other GIP implementations has been copied yet.

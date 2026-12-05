@@ -27,7 +27,10 @@ extern "C" {
 #define CFG_TUD_VENDOR_TX_BUFSIZE 64
 
 #define CFG_TUD_MSC 0
-#define CFG_TUD_HID 0
+// The DualSense identity's HID interface. Its largest report (feature 0x20,
+// with ID) is 64 bytes.
+#define CFG_TUD_HID 1
+#define CFG_TUD_HID_EP_BUFSIZE 64
 #define CFG_TUD_MIDI 0
 
 #ifdef __cplusplus

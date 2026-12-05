@@ -175,3 +175,81 @@ TEST(endpoint_addresses_are_unique) {
         }
     }
 }
+
+TEST(dualsense_device_descriptor) {
+    const Identity id = identity_for(Family::dualsense, false);
+    const uint8_t expected[] = {0x12, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40, 0x4c,
+                                0x05, 0xe6, 0x0c, 0x00, 0x01, 0x01, 0x02, 0x03, 0x01};
+    CHECK_EQ(id.device.size(), sizeof(expected));
+    CHECK(id.device.size() == sizeof(expected) &&
+          std::memcmp(id.device.data(), expected, sizeof(expected)) == 0);
+    CHECK(std::strcmp(id.manufacturer, "Sony Interactive Entertainment") == 0);
+    CHECK(std::strcmp(id.product, "DualSense Wireless Controller") == 0);
+    CHECK(identity_for(Family::xbox_series).hid_report.empty());
+}
+
+TEST(dualsense_config_has_hid_and_side) {
+    for (bool cdc : {false, true}) {
+        const Identity id = identity_for(Family::dualsense, cdc);
+        const ParsedConfig c = parse(id.config);
+        CHECK(c.well_formed);
+        CHECK_EQ(c.total_length, id.config.size());
+        CHECK_EQ(c.num_interfaces, cdc ? 4 : 2);
+        const Interface* hid = find_interface(c, 0);
+        CHECK(hid != nullptr && hid->cls == 0x03 && hid->endpoints.size() == 2);
+        if (hid != nullptr && hid->endpoints.size() == 2) {
+            CHECK_EQ(hid->endpoints[0].address, 0x84);
+            CHECK_EQ(hid->endpoints[1].address, 0x03);
+            CHECK_EQ(hid->endpoints[0].max_packet, 64);
+        }
+        const Interface* side = find_interface(c, 1);
+        CHECK(side != nullptr && side->cls == 0xff && side->endpoints.size() == 2);
+    }
+}
+
+// The HID class descriptor announces the report descriptor's length, and
+// hid-playstation needs report IDs 0x01 (input), 0x02 (output) and the
+// feature reports 0x05, 0x09 and 0x20 with the sizes it reads.
+TEST(dualsense_report_descriptor_matches_hid_descriptor) {
+    const Identity id = identity_for(Family::dualsense, false);
+    CHECK_EQ(id.hid_report.size(), size_t{337});
+    const auto cfg = id.config;
+    size_t i = 0;
+    uint16_t announced = 0;
+    while (i + 1 < cfg.size()) {
+        if (cfg[i + 1] == 0x21) {
+            announced = static_cast<uint16_t>(cfg[i + 7] | (cfg[i + 8] << 8));
+        }
+        i += cfg[i];
+    }
+    CHECK_EQ(announced, id.hid_report.size());
+    CHECK_EQ(id.hid_report.back(), uint8_t{0xc0});
+    // Report ID followed by usage and count: 85 id 09 usage 95 count.
+    auto count_of = [&](uint8_t report_id) -> int {
+        for (size_t k = 0; k + 5 < id.hid_report.size(); ++k) {
+            if (id.hid_report[k] == 0x85 && id.hid_report[k + 1] == report_id && id.hid_report[k + 4] == 0x95) {
+                return id.hid_report[k + 5];
+            }
+        }
+        return -1;
+    };
+    CHECK_EQ(count_of(0x02), 47);
+    CHECK_EQ(count_of(0x05), 40);
+    CHECK_EQ(count_of(0x09), 19);
+    CHECK_EQ(count_of(0x20), 63);
+}
+
+TEST(dualsense_endpoint_addresses_are_unique) {
+    for (bool cdc : {false, true}) {
+        const ParsedConfig c = parse(identity_for(Family::dualsense, cdc).config);
+        std::vector<uint8_t> seen;
+        for (const Interface& itf : c.interfaces) {
+            for (const Endpoint& ep : itf.endpoints) {
+                for (uint8_t s : seen) {
+                    CHECK(s != ep.address);
+                }
+                seen.push_back(ep.address);
+            }
+        }
+    }
+}

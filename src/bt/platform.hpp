@@ -6,7 +6,9 @@
 #include <span>
 
 #include "core/battery.hpp"
+#include "core/family.hpp"
 #include "core/pairing_slots.hpp"
+#include "sony/ds5_features.hpp"
 
 namespace bt {
 
@@ -23,7 +25,8 @@ enum class EventType : uint8_t {
 };
 
 struct Event {
-    static constexpr size_t kMaxReport = 64;
+    // Largest raw input report: the DualSense's 78-byte Bluetooth 0x31.
+    static constexpr size_t kMaxReport = 80;
 
     EventType type = EventType::connected;
     uint32_t session = 0;
@@ -32,6 +35,9 @@ struct Event {
     // battery events: the level, or battery_failed when the reading is lost.
     bc250::BatteryState battery{};
     bool battery_failed = false;
+    // ready events: the controller's family and identity address.
+    bc250::Family family = bc250::Family::none;
+    bc250::BtAddr addr{};
 
     std::span<const uint8_t> report() const { return {data.data(), len}; }
 };
@@ -46,12 +52,18 @@ void platform_register();
 // overflow event.
 bool pop_event(Event& out);
 
-// Sends a BLE HID output report (`report` starts at the report ID, e.g. 0x03
-// for Xbox rumble) to a live session. Returns false and sends nothing when the
-// session is unknown, stale or not ready. If the link is momentarily busy the
-// newest report is held and retried from the poll timer (latest wins, so a
-// rumble stop is never lost behind a start).
+// Sends an HID output report to a live session. Returns false and sends
+// nothing when the session is unknown, stale or not ready.
+// - BLE: `report` starts at the report ID (e.g. 0x03 for Xbox rumble). If the
+//   link is momentarily busy the newest report is held and retried from the
+//   poll timer (latest wins, so a rumble stop is never lost behind a start).
+// - Classic (DualSense): `report` starts at the 0xa2 HID transaction header;
+//   Bluepad32 copies it and queues it when the channel is busy.
 bool send_output(uint32_t session, std::span<const uint8_t> report);
+
+// The DualSense feature reports read from a live session's controller during
+// setup; null when the session is unknown. Valid until the next poll.
+const bc250::sony::Ds5Features* ds5_features(uint32_t session);
 
 // Read-only views for the side channel. All run on the BTstack run loop.
 // The remembered controllers; valid until the next poll may change them.

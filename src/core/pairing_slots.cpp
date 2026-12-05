@@ -9,6 +9,12 @@ constexpr uint8_t kFormat = 0x01;
 constexpr size_t kEntryBytes = 6 + 1 + 4;
 constexpr uint16_t kMicrosoftVid = 0x045e;
 constexpr uint16_t kSeriesBlePid = 0x0b13;
+constexpr uint16_t kSonyVid = 0x054c;
+constexpr uint16_t kDualSensePid = 0x0ce6;
+
+bool storable(uint8_t family) {
+    return family == static_cast<uint8_t>(Family::xbox_series) || family == static_cast<uint8_t>(Family::dualsense);
+}
 
 }  // namespace
 
@@ -101,10 +107,10 @@ std::optional<PairingSlots> PairingSlots::deserialize(std::span<const uint8_t> b
         const uint8_t* p = bytes.data() + 2 + i * kEntryBytes;
         Slot s{};
         std::copy(p, p + 6, s.addr.begin());
-        if (p[6] != static_cast<uint8_t>(Family::xbox_series)) {
+        if (!storable(p[6])) {
             return std::nullopt;
         }
-        s.family = Family::xbox_series;
+        s.family = static_cast<Family>(p[6]);
         s.last_used = static_cast<uint32_t>(p[7]) | static_cast<uint32_t>(p[8]) << 8 |
                       static_cast<uint32_t>(p[9]) << 16 | static_cast<uint32_t>(p[10]) << 24;
         if (result.contains(s.addr)) {
@@ -125,6 +131,14 @@ bool admit_discovery(const BtAddr& addr, bool window_open, const PairingSlots& s
     return window_open || slots.contains(addr);
 }
 
-bool supported_device(uint16_t vid, uint16_t pid) { return vid == kMicrosoftVid && pid == kSeriesBlePid; }
+Family family_for(uint16_t vid, uint16_t pid) {
+    if (vid == kMicrosoftVid && pid == kSeriesBlePid) {
+        return Family::xbox_series;
+    }
+    if (vid == kSonyVid && pid == kDualSensePid) {
+        return Family::dualsense;
+    }
+    return Family::none;
+}
 
 }  // namespace bc250

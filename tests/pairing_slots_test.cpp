@@ -127,6 +127,15 @@ TEST(deserialize_rejects_truncated_and_trailing_bytes) {
     CHECK(!PairingSlots::deserialize(longer).has_value());
 }
 
+TEST(dualsense_slot_round_trips) {
+    PairingSlots s;
+    s.admit(addr(1), Family::xbox_series, 1);
+    s.admit(addr(2), Family::dualsense, 2);
+    const auto back = PairingSlots::deserialize(s.serialize());
+    CHECK(back.has_value());
+    CHECK(back->slots()[1].family == Family::dualsense);
+}
+
 TEST(deserialize_rejects_duplicates_and_unknown_family) {
     PairingSlots s;
     s.admit(addr(1), Family::xbox_series, 1);
@@ -138,6 +147,8 @@ TEST(deserialize_rejects_duplicates_and_unknown_family) {
     CHECK(!PairingSlots::deserialize(dup).has_value());
     std::vector<uint8_t> fam = s.serialize();
     fam[2 + 6] = 0x7f;
+    CHECK(!PairingSlots::deserialize(fam).has_value());
+    fam[2 + 6] = 0x00;  // Family::none is never stored
     CHECK(!PairingSlots::deserialize(fam).has_value());
 }
 
@@ -156,10 +167,12 @@ TEST(stranger_accepted_with_window_open) {
     CHECK(admit_discovery(addr(9), true, s));
 }
 
-TEST(only_series_ble_identity_is_supported) {
-    CHECK(!supported_device(0x045e, 0x0b12));
-    CHECK(supported_device(0x045e, 0x0b13));
-    CHECK(!supported_device(0x054c, 0x0b13));
+TEST(supported_bluetooth_identities_map_to_families) {
+    CHECK(family_for(0x045e, 0x0b13) == Family::xbox_series);
+    CHECK(family_for(0x054c, 0x0ce6) == Family::dualsense);
+    CHECK(family_for(0x045e, 0x0b12) == Family::none);  // the USB identity, never a Bluetooth peer
+    CHECK(family_for(0x054c, 0x0b13) == Family::none);
+    CHECK(family_for(0x054c, 0x0df2) == Family::none);  // DualSense Edge: not yet supported
 }
 
 TEST(identity_prefers_resolved_over_connection_address) {

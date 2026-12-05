@@ -14,10 +14,24 @@ a normal `xpad` device.
   so trigger rumble needs a host that does (the bc250d takeover mode, M3).
 - Power-on pulse and sense for the BC250 (off by default, see below).
 - Status side channel (see below).
+- DualSense (`054c:0ce6`) over classic Bluetooth, presented as a wired USB
+  DualSense (`054c:0ce6`, bound by `hid-playstation`): input, touchpad and
+  motion are passed through, and the host's output (rumble, lightbar, player
+  LEDs, adaptive triggers) goes back to the controller. Not yet tested on
+  hardware.
+
+The receiver presents the USB identity of the active controller. When a
+controller of another family (or a different DualSense) becomes active, it
+leaves the bus and re-enumerates as that controller, after sending the old
+identity neutral input. The identity is kept in flash, so after a power cycle
+it comes back as the last active controller; for a DualSense this includes the
+calibration and firmware reports `hid-playstation` reads at probe time.
 
 Not yet supported or untested:
 
-- Sony and other Xbox models (M2/M3).
+- DualSense Edge, DualShock 4/3 and other Xbox models (M2/M3).
+- DualSense feature reports other than `0x05`, `0x09` and `0x20` (for example
+  the factory-info commands `0x80`/`0x81` some testers use) are not forwarded.
 - Replacing the least recently used slot when a fifth controller pairs is
   host-tested only; it has not been exercised on hardware.
 - Controllers that use resolvable private addresses: a bonded reconnect is

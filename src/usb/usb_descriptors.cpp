@@ -9,24 +9,31 @@
 
 namespace {
 
-// The receiver presents one family; M2 and M3 will select it at runtime.
-constexpr bc250::Family kActiveFamily = bc250::Family::xbox_series;
+bc250::Family g_presented = bc250::Family::xbox_series;
 
 }  // namespace
 
+namespace bc250::usb {
+
+Family presented() { return g_presented; }
+
+void set_presented(Family family) { g_presented = family; }
+
+}  // namespace bc250::usb
+
 extern "C" {
 
-const uint8_t* tud_descriptor_device_cb() { return bc250::usb::identity_for(kActiveFamily).device.data(); }
+const uint8_t* tud_descriptor_device_cb() { return bc250::usb::identity_for(g_presented).device.data(); }
 
 const uint8_t* tud_descriptor_configuration_cb(uint8_t) {
-    return bc250::usb::identity_for(kActiveFamily).config.data();
+    return bc250::usb::identity_for(g_presented).config.data();
 }
 
 const uint16_t* tud_descriptor_string_cb(uint8_t index, uint16_t) {
     // Large enough for the length/type header plus 31 UTF-16 code units.
     static uint16_t desc[32];
     char serial[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];
-    const bc250::usb::Identity id = bc250::usb::identity_for(kActiveFamily);
+    const bc250::usb::Identity id = bc250::usb::identity_for(g_presented);
     const char* text = nullptr;
     size_t chars = 0;
 

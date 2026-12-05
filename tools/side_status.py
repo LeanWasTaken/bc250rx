@@ -13,7 +13,8 @@ import struct
 import sys
 import time
 
-VID, PID = 0x045E, 0x0B12
+# USB identities the receiver presents: Xbox Series (GIP) and DualSense.
+IDENTITIES = {(0x045E, 0x0B12), (0x054C, 0x0CE6)}
 IFACE = 1
 EP_OUT, EP_IN = 0x05, 0x85
 TIMEOUT_MS = 1000
@@ -22,7 +23,7 @@ USBDEVFS_CLAIMINTERFACE = 0x8004550F
 USBDEVFS_RELEASEINTERFACE = 0x80045510
 USBDEVFS_BULK = 0xC0185502
 
-FAMILY = {0: "none", 1: "xbox_series"}
+FAMILY = {0: "none", 1: "xbox_series", 2: "dualsense"}
 SOURCE = {0: "unknown", 1: "battery", 2: "usb"}
 POWER = ["disabled", "unknown", "off", "on", "pulsing", "confirming", "fault"]
 
@@ -46,11 +47,12 @@ def read_attr(path):
 
 
 def find_device():
-    """Return /dev/bus/usb path of the receiver: 045e:0b12 with an ff/00/00 interface."""
+    """Return /dev/bus/usb path of the receiver: one of IDENTITIES with an ff/00/00 interface."""
     base = "/sys/bus/usb/devices"
     for name in sorted(os.listdir(base)):
         dev = os.path.join(base, name)
-        if read_attr(dev + "/idVendor") != "%04x" % VID or read_attr(dev + "/idProduct") != "%04x" % PID:
+        ids = (read_attr(dev + "/idVendor"), read_attr(dev + "/idProduct"))
+        if ids not in {("%04x" % v, "%04x" % p) for v, p in IDENTITIES}:
             continue
         for entry in os.listdir(dev):
             if not entry.startswith(name + ":"):
@@ -108,7 +110,7 @@ def main():
         return 2
     path, name = find_device()
     if path is None:
-        print("no receiver found (045e:0b12 with an ff/00/00 interface)", file=sys.stderr)
+        print("no receiver found (045e:0b12 or 054c:0ce6 with an ff/00/00 interface)", file=sys.stderr)
         return 1
     print("device %s (%s)" % (name, path))
     fd = os.open(path, os.O_RDWR)

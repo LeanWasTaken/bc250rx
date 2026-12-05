@@ -67,8 +67,10 @@ bool is_resolvable_private(const BtAddr& addr);
 // True when addr is already bonded or the pairing window is open.
 bool admit_discovery(const BtAddr& addr, bool window_open, const PairingSlots& slots);
 
-// Only the Xbox Series BLE identity (045e:0b13) is accepted in M1. 0b12 is the
-// USB identity this receiver presents to the host, never a Bluetooth peer.
-bool supported_device(uint16_t vid, uint16_t pid);
+// Family of a supported Bluetooth controller, Family::none for anything else:
+// Xbox Series over BLE (045e:0b13) and DualSense over classic Bluetooth
+// (054c:0ce6). 045e:0b12 is the USB identity this receiver presents to the
+// host, never a Bluetooth peer.
+Family family_for(uint16_t vid, uint16_t pid);
 
 }  // namespace bc250

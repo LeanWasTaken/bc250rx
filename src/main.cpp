@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <vector>
 #include <string_view>
 #include <span>
 
@@ -9,6 +10,7 @@
 #include "bt/platform.hpp"
 #include "board/board.hpp"
 #include "core/bootsel_timer.hpp"
+#include "core/identity_record.hpp"
 #include "core/power_policy.hpp"
 #include "core/side_protocol.hpp"
 #include "core/supervisor.hpp"
@@ -16,10 +18,16 @@
 #include "pico/stdlib.h"
 #include "tusb.h"
 #include "usb/gip_driver.hpp"
+#include "usb/hid_ds5.hpp"
+#include "usb/identity.hpp"
+#include "usb/identity_switch.hpp"
 
+// uni.h would pull in BTstack's HID definitions, which clash with TinyUSB's
+// HID class header; only Bluepad32's init entry point is needed here.
 extern "C" {
 #include <btstack_run_loop.h>
-#include <uni.h>
+#include <btstack_tlv.h>
+#include <uni_init.h>
 }
 
 #if BC250_DEV_LOG
@@ -47,7 +55,112 @@ void log_gip_out(std::span<const uint8_t> packet) {
 bc250::Supervisor g_supervisor{bc250::Supervisor::Io{
     [](std::span<const uint8_t> packet) { return bc250::usb::gip_send(packet); },
     [](uint32_t session, std::span<const uint8_t> report) { bt::send_output(session, report); },
+    [](std::span<const uint8_t> report) { return bc250::usb::hid_send(report); },
 }};
+
+// The presented USB identity and the record of it kept in flash (BTstack's
+// TLV store, the one that holds the bonds). Loaded before USB starts, written
+// when it changes; see core/identity_record.hpp.
+constexpr uint32_t kIdentityTag = (uint32_t{'B'} << 24) | (uint32_t{'C'} << 16) | (uint32_t{'I'} << 8) | uint32_t{'D'};
+bc250::IdentityRecord g_record;
+bc250::usb::IdentitySwitch g_switch{bc250::Family::xbox_series};
+// Between the switch's disconnect and the host configuring the new identity,
+// no controller interface counts as mounted.
+bool g_usb_detached = false;
+bool g_configured = false;   // SET_CONFIGURATION seen since the last reset
+bool g_hid_reported = false; // last DualSense mount state given to the supervisor
+
+const btstack_tlv_t* identity_tlv(void** ctx) {
+    const btstack_tlv_t* impl = nullptr;
+    btstack_tlv_get_instance(&impl, ctx);
+    return impl;
+}
+
+void load_identity() {
+    void* ctx = nullptr;
+    const btstack_tlv_t* tlv = identity_tlv(&ctx);
+    if (tlv == nullptr) {
+        return;
+    }
+    std::array<uint8_t, 8 + bc250::sony::Ds5Features::kTotalLen> buf{};
+    const int n = tlv->get_tag(ctx, kIdentityTag, buf.data(), buf.size());
+    g_record = bc250::IdentityRecord::load(std::span<const uint8_t>(buf.data(), n > 0 ? static_cast<size_t>(n) : 0));
+}
+
+void save_identity() {
+    void* ctx = nullptr;
+    const btstack_tlv_t* tlv = identity_tlv(&ctx);
+    if (tlv == nullptr) {
+        return;
+    }
+    const std::vector<uint8_t> bytes = g_record.serialize();
+    if (tlv->store_tag(ctx, kIdentityTag, bytes.data(), static_cast<uint32_t>(bytes.size())) != 0) {
+        std::printf("identity: storing the USB identity failed\n");
+    }
+}
+
+std::span<const uint8_t> feature_report(uint8_t report_id) {
+    if (g_switch.presented() != bc250::Family::dualsense) {
+        return {};
+    }
+    return g_record.features.get(report_id);
+}
+
+// A controller became active: keep or change the presented identity, and
+// remember it (with a DualSense's feature reports) for the next boot.
+void present_for(const bt::Event& e) {
+    const bool change = bc250::needs_switch(g_record, e.family, e.addr);
+    bc250::IdentityRecord next = g_record;
+    if (e.family == bc250::Family::dualsense) {
+        const bc250::sony::Ds5Features* features = bt::ds5_features(e.session);
+        if (features == nullptr || !features->complete()) {
+            return;  // the link went away; nothing to present
+        }
+        next.family = e.family;
+        next.addr = e.addr;
+        next.features = *features;  // refreshed even when unchanged in use
+    } else if (change) {
+        next = bc250::IdentityRecord{};
+        next.family = e.family;
+        next.addr = e.addr;
+    }
+    if (next == g_record) {
+        return;
+    }
+    g_record = next;
+    save_identity();
+    if (change) {
+        std::printf("identity: switching to family %u\n", static_cast<unsigned>(e.family));
+        // A different DualSense is the same family; force the re-probe.
+        g_switch.request(e.family, board::now_ms(), true);
+    }
+}
+
+void identity_poll(uint32_t now) {
+    switch (g_switch.poll(now, g_supervisor.drained())) {
+        case bc250::usb::IdentitySwitch::Action::disconnect:
+            g_usb_detached = true;
+            g_configured = false;
+            g_supervisor.on_usb_mounted(false);
+            g_hid_reported = false;
+            tud_disconnect();
+            break;
+        case bc250::usb::IdentitySwitch::Action::connect:
+            bc250::usb::set_presented(g_switch.presented());
+            g_usb_detached = false;
+            tud_connect();
+            break;
+        case bc250::usb::IdentitySwitch::Action::none:
+            break;
+    }
+    // The GIP driver reports its own mount edges; the HID interface is
+    // mounted once the host configured the DualSense identity.
+    const bool hid = !g_usb_detached && g_configured && g_switch.presented() == bc250::Family::dualsense;
+    if (hid != g_hid_reported) {
+        g_hid_reported = hid;
+        g_supervisor.on_usb_mounted(hid, bc250::Family::dualsense);
+    }
+}
 
 // With BC250_POWER_CONTROL=OFF the policy is disabled and main() never
 // touches the pulse pin after board::init() drives it low, so GP16 cannot
@@ -174,7 +287,8 @@ void drain_bt_events() {
     while (bt::pop_event(e)) {
         switch (e.type) {
             case bt::EventType::ready:
-                g_supervisor.on_connected(e.session, bc250::Family::xbox_series);
+                g_supervisor.on_connected(e.session, e.family);
+                present_for(e);
                 break;
             case bt::EventType::report:
                 g_supervisor.on_bt_report(e.session, e.report());
@@ -212,6 +326,7 @@ void usb_poll(btstack_timer_source_t* timer) {
     tud_task();
     drain_bt_events();
     g_supervisor.tick(now);
+    identity_poll(now);
     power_poll(now);
     bc250::usb::gip_poll(now);
     side_flush();
@@ -261,6 +376,10 @@ void status_poll(btstack_timer_source_t* timer) {
 
 }  // namespace
 
+extern "C" void tud_mount_cb() { g_configured = true; }
+
+extern "C" void tud_umount_cb() { g_configured = false; }
+
 #if BC250_DEV_LOG
 extern "C" void tud_cdc_line_coding_cb(uint8_t, cdc_line_coding_t const* coding) {
     // A 1200-baud open/close is the conventional "reboot into BOOTSEL" touch.
@@ -280,7 +399,27 @@ int main() {
 
     bc250::usb::gip_set_out_handler(on_gip_out);
     bc250::usb::side_set_rx_handler(on_side_request);
-    bc250::usb::gip_set_mount_handler([](bool mounted) { g_supervisor.on_usb_mounted(mounted); });
+    bc250::usb::hid_set_out_handler([](std::span<const uint8_t> report) { g_supervisor.on_hid_out(report); });
+    bc250::usb::hid_set_feature_source(feature_report);
+    bc250::usb::gip_set_mount_handler([](bool mounted) {
+        // While another identity is presented, or the switch has the
+        // receiver off the bus, the GIP interface is not the input path.
+        // A late "unmounted" edge from the old GIP interface after a switch
+        // to the DualSense must not unmount the HID path either.
+        if (g_switch.presented() == bc250::Family::xbox_series && !g_usb_detached) {
+            g_supervisor.on_usb_mounted(mounted, bc250::Family::xbox_series);
+        }
+    });
+
+    // CYW43 init brings up BTstack's flash store, which holds the identity
+    // to enumerate as, so USB starts after it.
+    if (!board::init()) {
+        std::printf("board init failed (CYW43)\n");
+        return 1;
+    }
+    load_identity();
+    g_switch = bc250::usb::IdentitySwitch{g_record.family};
+    bc250::usb::set_presented(g_record.family);
     if (!tud_init(BOARD_TUD_RHPORT)) {
 #if BC250_DEV_LOG
         // A dev board without USB can only be recovered by hand; drop back
@@ -288,11 +427,6 @@ int main() {
         reset_usb_boot(0, 0);
 #endif
         std::printf("tud_init failed\n");
-        return 1;
-    }
-
-    if (!board::init()) {
-        std::printf("board init failed (CYW43)\n");
         return 1;
     }
     board::led(true);

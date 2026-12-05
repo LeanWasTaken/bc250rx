@@ -11,6 +11,9 @@ void Supervisor::on_connected(uint32_t session, Family family) {
         if (active_ != session && family_ == Family::xbox_series) {
             const auto stop = xbox::ble_rumble_stop();
             io_.bt_send(active_, stop);
+        } else if (active_ != session && family_ == Family::dualsense) {
+            const auto stop = sony::bt_output_stop(ds_out_seq_++);
+            io_.bt_send(active_, stop);
         }
         on_disconnected(active_);
     }
@@ -41,11 +44,31 @@ void Supervisor::on_bt_overflow(uint32_t session) {
     // current_ may have missed a release; the next report replaces it.
     current_ = xbox::gip_neutral_input(0);
     has_state_ = false;
+    set_ds_state(sony::usb_neutral_input(ds_current_[sony::kUsbStatusOffset]));
+    ds_ps_ = false;
     flush();
 }
 
 void Supervisor::on_bt_report(uint32_t session, std::span<const uint8_t> report) {
-    if (session == 0 || session != active_ || family_ != Family::xbox_series) {
+    if (session == 0 || session != active_) {
+        return;
+    }
+    if (family_ == Family::dualsense) {
+        const auto usb = sony::usb_input_from_bt(report);
+        if (!usb) {
+            return;  // malformed or another report: keep the last valid state
+        }
+        const bool ps = sony::ps_pressed(*usb);
+        if (ps && !ds_ps_) {
+            power_request_ = true;
+        }
+        ds_ps_ = ps;
+        ds_report_seen_ = true;
+        set_ds_state(*usb);
+        flush();
+        return;
+    }
+    if (family_ != Family::xbox_series) {
         return;
     }
     const auto input = xbox::gip_input_from_ble(report, 0);
@@ -91,12 +114,30 @@ void Supervisor::on_usb_out(std::span<const uint8_t> packet) {
     }
 }
 
-void Supervisor::on_usb_mounted(bool mounted) {
+void Supervisor::on_hid_out(std::span<const uint8_t> report) {
+    if (active_ == 0 || family_ != Family::dualsense) {
+        return;
+    }
+    if (const auto out = sony::bt_output_from_usb(report, ds_out_seq_)) {
+        ++ds_out_seq_;
+        io_.bt_send(active_, *out);
+    }
+}
+
+void Supervisor::on_usb_mounted(bool mounted, Family identity) {
     count_ = 0;
     resync_ = false;
     mounted_ = mounted;
+    usb_family_ = mounted ? identity : Family::none;
+    ds_pending_ = false;
     if (!mounted) {
         host_guide_ = false;  // the host forgot its state with the interface
+        return;
+    }
+    if (identity == Family::dualsense) {
+        // The host starts from whatever state is current, neutral included.
+        ds_pending_ = true;
+        flush();
         return;
     }
     // The supervisor, not the USB link, owns the first packets after a mount
@@ -114,7 +155,17 @@ void Supervisor::on_usb_mounted(bool mounted) {
     flush();
 }
 
-void Supervisor::tick(uint32_t) {
+void Supervisor::tick(uint32_t now_ms) {
+    if (ds_report_seen_) {
+        // The status byte arrives with every report, so the reading is as old
+        // as the newest report.
+        ds_report_seen_ = false;
+        if (const auto b = sony::battery_from_status(ds_current_[sony::kUsbStatusOffset])) {
+            battery_ = std::make_pair(*b, now_ms);
+        } else {
+            battery_.reset();
+        }
+    }
     flush();
     if (resync_ && count_ == 0 && mounted_ && active_ != 0) {
         resync_ = false;
@@ -146,7 +197,7 @@ void Supervisor::push_guide(bool pressed) {
 }
 
 void Supervisor::push(const Entry& entry) {
-    if (!mounted_) {
+    if (!gip_mounted()) {
         return;
     }
     if (count_ == kQueueDepth) {
@@ -163,7 +214,7 @@ void Supervisor::push(const Entry& entry) {
 // Guide press it has not yet seen released, that release.
 void Supervisor::recover(bool resync) {
     count_ = 0;
-    if (!mounted_) {
+    if (!gip_mounted()) {
         return;
     }
     const bool release_guide = host_guide_;
@@ -190,6 +241,15 @@ void Supervisor::neutralise_state() {
     guide_ble_ = false;
     resync_ = false;
     battery_.reset();
+    // No controller (or a new one that has not reported): no battery level.
+    set_ds_state(sony::usb_neutral_input(sony::kStatusUnknown));
+    ds_ps_ = false;
+    ds_report_seen_ = false;
+}
+
+void Supervisor::set_ds_state(const std::array<uint8_t, sony::kUsbInputLen>& report) {
+    ds_current_ = report;
+    ds_pending_ = hid_mounted();
 }
 
 void Supervisor::flush() {
@@ -203,6 +263,9 @@ void Supervisor::flush() {
         }
         head_ = (head_ + 1) % kQueueDepth;
         --count_;
+    }
+    if (ds_pending_ && hid_mounted() && io_.hid_send && io_.hid_send(ds_current_)) {
+        ds_pending_ = false;
     }
 }
 

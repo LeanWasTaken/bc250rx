@@ -45,6 +45,7 @@ struct Rig {
             return true;
         },
         [this](uint32_t session, std::span<const uint8_t> p) { bt.emplace_back(session, Bytes(p.begin(), p.end())); },
+        [](std::span<const uint8_t>) { return false; },  // no HID interface on the Series identity
     }};
 
     void connect(uint32_t session = 1) {

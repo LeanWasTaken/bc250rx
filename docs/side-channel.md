@@ -7,8 +7,9 @@ rumble and no secrets: pairing keys never leave the receiver.
 ## Transport
 
 - USB interface 1, class/subclass/protocol `ff/00/00` (vendor), always present
-  in every build, on the same device as the GIP interface (VID `045e`,
-  PID `0b12`).
+  in every build and every identity: next to the GIP interface on the Xbox
+  Series identity (VID `045e`, PID `0b12`), next to the HID interface on the
+  DualSense identity (VID `054c`, PID `0ce6`).
 - Bulk OUT endpoint `0x05` (host to receiver), bulk IN endpoint `0x85`
   (receiver to host), 64-byte packets.
 - One frame is exactly one bulk packet. Frames are never split or combined.
@@ -20,8 +21,10 @@ rumble and no secrets: pairing keys never leave the receiver.
   delivered, so a host may receive replies to superseded requests. Hosts must
   match replies by type and should keep one request in flight.
 
-The host finds the receiver by VID/PID plus an interface `ff/00/00`
-(the real Xbox controller shares the VID/PID but has no such interface).
+The host finds the receiver by either VID/PID plus an interface `ff/00/00`
+(the real controllers share the VID/PIDs but have no such interface). The
+identity changes when another controller family becomes active, so the
+device can disappear and return under the other VID/PID.
 Claim interface 1 only; do not detach the driver from interface 0.
 
 ## Frame
@@ -70,7 +73,7 @@ git checkout). It is cut to 32 bytes by shortening the describe part, so the
 
 | Offset | Size | Field |
 | --- | --- | --- |
-| 0 | 1 | active family: `0` none, `1` Xbox Series |
+| 0 | 1 | active family: `0` none, `1` Xbox Series, `2` DualSense |
 | 1 | 1 | connected: `1` when a controller session is ready, else `0` |
 | 2 | 1 | battery: 0..100 percent, or `0xFF` when unknown |
 | 3 | 1 | power status (below) |

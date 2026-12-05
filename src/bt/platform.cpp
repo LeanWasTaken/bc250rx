@@ -50,7 +50,8 @@ Event* queue_claim(bool lifecycle) {
 
 void queue_commit() { g_head.store(g_head.load(std::memory_order_relaxed) + 1, std::memory_order_release); }
 
-void push_lifecycle(EventType type, uint32_t session) {
+void push_lifecycle(EventType type, uint32_t session, bc250::Family family = bc250::Family::none,
+                    const bc250::BtAddr& addr = {}) {
     Event* e = queue_claim(true);
     if (e == nullptr) {
         loge("platform: event queue full, lifecycle event %d lost\n", static_cast<int>(type));
@@ -59,6 +60,8 @@ void push_lifecycle(EventType type, uint32_t session) {
     e->type = type;
     e->session = session;
     e->len = 0;
+    e->family = family;
+    e->addr = addr;
     queue_commit();
 }
 
@@ -83,11 +86,14 @@ struct Link {
     bool ready = false;
     bool overflowed = false;  // an overflow event is outstanding for this session
     void (*chained_parse)(uni_hid_device_t*, const uint8_t*, uint16_t) = nullptr;
-    static constexpr size_t kOutMax = 16;
+    static constexpr size_t kOutMax = 80;  // DualSense output with header: 79
     // Newest output report that hit a busy link; report ID first. Only a
     // holding place for the retry: BTstack is never given a pointer into it.
     std::array<uint8_t, kOutMax> pending_out{};
     uint8_t pending_out_len = 0;
+    bool classic = false;  // BR/EDR link (DualSense); BLE otherwise
+    bc250::Family family = bc250::Family::none;
+    bc250::sony::Ds5Features features;  // filled while Bluepad32 sets up a DualSense
     // Buffers BTstack reads output reports from (see write_output).
     std::array<std::array<uint8_t, kOutMax>, 2> stage{};
     uint8_t stage_next = 0;
@@ -242,6 +248,7 @@ uint32_t g_counter = 1;
 struct PendingAdmission {
     bc250::BtAddr addr;
     bool admit;  // false: forget this peer's bond instead
+    bc250::Family family;
 };
 std::array<PendingAdmission, 4> g_pending;
 size_t g_pending_count = 0;
@@ -250,9 +257,9 @@ size_t g_pending_count = 0;
 // leaves a usable but unrecorded bond.
 bool g_sweep_unrecorded = false;
 
-bool queue_pending(const bc250::BtAddr& addr, bool admit) {
+bool queue_pending(const bc250::BtAddr& addr, bool admit, bc250::Family family = bc250::Family::none) {
     if (g_pending_count < g_pending.size()) {
-        g_pending[g_pending_count++] = PendingAdmission{addr, admit};
+        g_pending[g_pending_count++] = PendingAdmission{addr, admit, family};
         return true;
     }
     loge("platform: pending admission queue full, will sweep unrecorded bonds\n");
@@ -390,7 +397,7 @@ void process_pending() {
             save_slots();
             continue;
         }
-        if (auto evicted = g_slots.admit(p.addr, bc250::Family::xbox_series, g_counter++)) {
+        if (auto evicted = g_slots.admit(p.addr, p.family, g_counter++)) {
             forget_bond(*evicted);
         }
         save_slots();
@@ -419,8 +426,11 @@ void update_led(uint32_t now_ms, bool window_open) {
     board::led(on);
 }
 
-// Writes `report` (report ID first) to the controller's HID output report
-// characteristic. Bluepad32's own Xbox rumble path does the same for BLE
+// Writes `report` to the controller. Classic links get it on the HID
+// interrupt channel, header byte first; Bluepad32 copies it.
+//
+// BLE links: `report` (report ID first) goes to the controller's HID output
+// report characteristic. Bluepad32's own Xbox rumble path does the same for BLE
 // firmware 5 controllers.
 //
 // hids_host_send_write_report keeps the pointer it is given and builds the ATT
@@ -434,6 +444,14 @@ void update_led(uint32_t now_ms, bool window_open) {
 uint8_t write_output(Link& link, const uint8_t* report, uint8_t len) {
     if (len < 2 || len > Link::kOutMax) {
         return ERROR_CODE_PARAMETER_OUT_OF_MANDATORY_RANGE;
+    }
+    if (link.classic) {
+        // Bluepad32 drops the report (with only a log line) without a channel.
+        if (link.dev->conn.interrupt_cid == 0) {
+            return ERROR_CODE_COMMAND_DISALLOWED;
+        }
+        uni_hid_device_send_intr_report(link.dev, report, len);
+        return ERROR_CODE_SUCCESS;
     }
     auto& buf = link.stage[link.stage_next];
     std::copy(report, report + len, buf.begin());
@@ -457,9 +475,11 @@ void retry_pending_outputs() {
     }
 }
 
+// Battery Service over GATT, BLE links only. A DualSense reports its battery
+// in every input report instead.
 void drive_battery(uint32_t now) {
     for (Link& l : g_links) {
-        if (l.dev == nullptr || !l.ready) {
+        if (l.dev == nullptr || !l.ready || l.classic) {
             continue;
         }
         switch (l.bas) {
@@ -521,11 +541,21 @@ void poll(btstack_timer_source_t* timer) {
     btstack_run_loop_add_timer(timer);
 }
 
+// A bonded DualSense reconnects by paging the receiver, so classic incoming
+// connections are allowed, but only from a remembered controller or while
+// the pairing window is open. BTstack rejects the rest at the connection
+// request, before any L2CAP channel exists.
+int accept_classic_connection(bd_addr_t addr, hci_link_type_t) {
+    const bool accept = bc250::admit_discovery(to_addr(addr), g_window.open(board::now_ms()), g_slots);
+    if (!accept) {
+        logi("platform: classic connection from %s refused\n", bd_addr_to_str(addr));
+    }
+    return accept ? 1 : 0;
+}
+
 void on_init(int, const char**) {
     logi("platform: init\n");
-    // Classic incoming connections would bypass the discovery gate and this
-    // receiver only supports a BLE controller.
-    uni_bt_allow_incoming_connections(false);
+    uni_bt_allow_incoming_connections(true);
 }
 
 void on_init_complete() {
@@ -536,6 +566,7 @@ void on_init_complete() {
     battery_service_client_init();
     g_hci_registration.callback = on_hci_event;
     hci_add_event_handler(&g_hci_registration);
+    gap_register_classic_connection_filter(accept_classic_connection);
     load_slots();
     uni_bt_start_scanning_and_autoconnect_unsafe();
     btstack_run_loop_set_timer_handler(&g_poll_timer, poll);
@@ -574,6 +605,7 @@ void on_device_connected(uni_hid_device_t* d) {
     *slot = Link{};
     slot->dev = d;
     slot->session = g_next_session++;
+    slot->classic = d->conn.protocol == UNI_BT_CONN_PROTOCOL_BR_EDR;
     logi("connected %s session %lu\n", bd_addr_to_str(d->conn.btaddr), static_cast<unsigned long>(slot->session));
     push_lifecycle(EventType::connected, slot->session);
 }
@@ -596,11 +628,15 @@ void on_device_disconnected(uni_hid_device_t* d) {
 
 uni_error_t on_device_ready(uni_hid_device_t* d) {
     Link* link = link_for(d);
-    const bc250::BtAddr addr = bc250::select_identity(resolved_identity(d), to_addr(d->conn.btaddr));
+    // Classic addresses are identity addresses; only BLE may need resolving.
+    const bool classic = link != nullptr && link->classic;
+    const bc250::BtAddr addr =
+        classic ? to_addr(d->conn.btaddr) : bc250::select_identity(resolved_identity(d), to_addr(d->conn.btaddr));
+    const bc250::Family family = bc250::family_for(d->vendor_id, d->product_id);
     logi("ready %s identity %02x:%02x:%02x:%02x:%02x:%02x vid=%04x pid=%04x\n", bd_addr_to_str(d->conn.btaddr),
          addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], d->vendor_id, d->product_id);
     const bool bonded = g_slots.contains(addr);
-    if (link == nullptr || !bc250::supported_device(d->vendor_id, d->product_id)) {
+    if (link == nullptr || family == bc250::Family::none) {
         logi("ready: unsupported device rejected\n");
         if (!bonded) {
             queue_pending(addr, false);
@@ -613,15 +649,27 @@ uni_error_t on_device_ready(uni_hid_device_t* d) {
         queue_pending(addr, false);
         return UNI_ERROR_IGNORE_DEVICE;
     }
-    if (!queue_pending(addr, true)) {
+    if (family == bc250::Family::dualsense && !link->features.complete()) {
+        // hid-playstation cannot probe a USB DualSense without them.
+        loge("ready: DualSense feature reports missing, rejected\n");
+        if (!bonded) {
+            queue_pending(addr, false);
+        }
+        return UNI_ERROR_IGNORE_DEVICE;
+    }
+    if (!queue_pending(addr, true, family)) {
         // Cannot record the bond, so do not let the controller stay connected.
         return UNI_ERROR_IGNORE_DEVICE;
+    }
+    link->family = family;
+    if (classic) {
+        link->bas = Link::Bas::absent;
     }
     link->chained_parse = d->report_parser.parse_input_report;
     d->report_parser.parse_input_report = on_raw_report;
     link->ready = true;
     ++g_connected_sessions;
-    push_lifecycle(EventType::ready, link->session);
+    push_lifecycle(EventType::ready, link->session, family, addr);
     return UNI_ERROR_SUCCESS;
 }
 
@@ -658,6 +706,20 @@ extern "C" uint8_t __wrap_device_information_service_client_query(hci_con_handle
         loge("platform: device information query refused, status %#x\n", status);
     }
     return status;
+}
+
+// Linked with -Wl,--wrap=uni_hid_parser_ds5_parse_feature_report: Bluepad32
+// reads the DualSense's feature reports 0x09, 0x20 and 0x05 during setup,
+// before the device is ready. A copy is kept for the USB identity.
+extern "C" void __real_uni_hid_parser_ds5_parse_feature_report(uni_hid_device_t* d, const uint8_t* report,
+                                                                uint16_t len);
+
+extern "C" void __wrap_uni_hid_parser_ds5_parse_feature_report(uni_hid_device_t* d, const uint8_t* report,
+                                                                uint16_t len) {
+    if (bt::Link* link = bt::link_for(d); link != nullptr && report != nullptr) {
+        link->features.store(std::span<const uint8_t>(report, len));
+    }
+    __real_uni_hid_parser_ds5_parse_feature_report(d, report, len);
 }
 
 namespace bt {
@@ -698,6 +760,15 @@ bool send_output(uint32_t session, std::span<const uint8_t> report) {
     return false;
 }
 
+
+const bc250::sony::Ds5Features* ds5_features(uint32_t session) {
+    for (const Link& l : g_links) {
+        if (l.dev != nullptr && l.session == session && session != 0) {
+            return &l.features;
+        }
+    }
+    return nullptr;
+}
 
 std::span<const bc250::Slot> slots() { return g_slots.slots(); }
 

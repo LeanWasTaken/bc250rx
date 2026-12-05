@@ -63,6 +63,7 @@ add_executable(bc250_receiver
     src/board/board.cpp
     src/core/battery.cpp
     src/core/battery_poll.cpp
+    src/core/identity_record.cpp
     src/core/info_reader_guard.cpp
     src/core/pairing_slots.cpp
     src/core/pairing_window.cpp
@@ -71,9 +72,13 @@ add_executable(bc250_receiver
     src/core/supervisor.cpp
     src/usb/gip_driver.cpp
     src/usb/gip_link.cpp
+    src/usb/hid_ds5.cpp
     src/usb/identity.cpp
+    src/usb/identity_switch.cpp
     src/usb/side_channel_usb.cpp
     src/usb/usb_descriptors.cpp
+    src/sony/ds5_features.cpp
+    src/sony/ds5_translate.cpp
     src/xbox/gip_translate.cpp
 )
 
@@ -90,6 +95,9 @@ target_compile_options(bc250_receiver PRIVATE -Wall -Wextra -Werror)
 # Bluepad32's Device Information query goes through platform.cpp, which frees
 # BTstack's single reader when a lost connection left it held.
 target_link_options(bc250_receiver PRIVATE -Wl,--wrap=device_information_service_client_query)
+# Bluepad32's DualSense setup hands each feature report it reads through
+# platform.cpp, which keeps them for the USB DualSense identity.
+target_link_options(bc250_receiver PRIVATE -Wl,--wrap=uni_hid_parser_ds5_parse_feature_report)
 
 target_link_libraries(bc250_receiver PRIVATE
     pico_stdlib

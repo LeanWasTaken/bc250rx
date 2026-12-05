@@ -9,7 +9,9 @@ if(NOT rc EQUAL 0 OR NOT describe)
     set(describe unknown)
     set(dirty "")
 else()
-    execute_process(COMMAND git status --porcelain --untracked-files=no
+    # Changed files inside a submodule do not count: configuring applies
+    # patches/ to the pinned BTstack. A different submodule commit still does.
+    execute_process(COMMAND git status --porcelain --untracked-files=no --ignore-submodules=dirty
         WORKING_DIRECTORY ${SOURCE_DIR}
         OUTPUT_VARIABLE changes OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
     if(changes)

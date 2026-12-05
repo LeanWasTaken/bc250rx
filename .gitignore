@@ -1,3 +1,6 @@
 /build-host/
 /.toolchain/
 /build-pico*/
+/build/
+/build-dev/
+__pycache__/

@@ -1,0 +1,53 @@
+name: Bug report
+description: Something does not work as described in the README.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. The details below let the problem be reproduced.
+  - type: dropdown
+    id: controller
+    attributes:
+      label: Controller
+      options:
+        - Xbox Wireless Controller (Series X|S)
+        - DualSense
+        - Other (say which below)
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Receiver firmware version
+      description: The `firmware` field printed by `sudo python3 -I tools/side_status.py`, or the release you flashed.
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      description: Machine, distribution and kernel (`uname -r`).
+      placeholder: BC-250, Bazzite 42, 6.15.4
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: dmesg
+    attributes:
+      label: Kernel log
+      description: Output of `sudo dmesg | tail -n 50` taken right after the problem.
+      render: text
+  - type: textarea
+    id: receiver-log
+    attributes:
+      label: Receiver log (optional)
+      description: With a developer build (`-DBC250_DEV_LOG=ON`) the receiver logs over its USB serial port.
+      render: text

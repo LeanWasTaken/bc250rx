@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest a new feature or support for another controller.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do?
+      description: The problem this would solve or the use it would enable.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How should it work?
+    validations:
+      required: true
+  - type: input
+    id: controller
+    attributes:
+      label: Controller (for controller support requests)
+      description: Model name, and its Bluetooth vendor and product ID if you know them.

@@ -1,9 +1,9 @@
-# bc250-controller
+# bc250rx
 
 > A Raspberry Pi Pico W that turns a wireless Xbox or PlayStation controller
 > into a wired one.
 
-bc250-controller is firmware for the Raspberry Pi Pico W. It connects to your
+bc250rx is firmware for the Raspberry Pi Pico W. It connects to your
 controller over Bluetooth and plugs into your computer as the real wired
 controller, so Linux binds its own drivers (`xpad` for Xbox, `hid-playstation`
 for DualSense) and every game sees a native pad. No host-side software, no
@@ -211,6 +211,12 @@ ctest --test-dir build-host --output-on-failure
   `0x09`, `0x20`); tools that read others, such as factory info, get no reply.
 - Browser gamepad testers do not show the Xbox Share button. Linux reports it
   as `KEY_RECORD`.
+
+## Contributing
+
+Bug reports, hardware test results and pull requests are welcome; see
+[CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately,
+as described in [SECURITY.md](SECURITY.md).
 
 ## Acknowledgements
 

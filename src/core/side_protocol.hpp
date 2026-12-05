@@ -22,8 +22,10 @@ inline constexpr size_t kMaxVersionLen = 32;
 
 inline constexpr uint8_t kHelloRequest = 0x01;
 inline constexpr uint8_t kStatusRequest = 0x02;
+inline constexpr uint8_t kBootselRequest = 0x03;
 inline constexpr uint8_t kHelloReply = 0x81;
 inline constexpr uint8_t kStatusReply = 0x82;
+inline constexpr uint8_t kBootselReply = 0x83;
 inline constexpr uint8_t kError = 0xff;
 
 inline constexpr uint32_t kCapStatus = 1u << 0;
@@ -31,6 +33,12 @@ inline constexpr uint32_t kCapStatus = 1u << 0;
 inline constexpr uint32_t kCapBatteryDetail = 1u << 1;
 // STATUS carries the Device Information reader counters after battery_age_s.
 inline constexpr uint32_t kCapInfoReader = 1u << 2;
+// BOOTSEL request supported.
+inline constexpr uint32_t kCapBootsel = 1u << 3;
+
+// The BOOTSEL request must carry exactly this payload, so a stray or
+// truncated packet cannot reboot the receiver.
+inline constexpr char kBootselMagic[4] = {'B', 'O', 'O', 'T'};
 
 inline constexpr uint8_t kBatteryUnknown = 0xff;
 // battery_age_s is seconds since the last battery update, saturating here;
@@ -46,6 +54,10 @@ struct Frame {
 // Accepts exactly one whole frame: magic, version 1, a length that matches the
 // buffer, at most kMaxFrame bytes.
 std::optional<Frame> parse_frame(std::span<const uint8_t> bytes);
+
+// True for a valid BOOTSEL request with the exact magic payload. The caller
+// reboots into the USB bootloader after the acknowledgement has been sent.
+bool is_bootsel_request(std::span<const uint8_t> packet);
 
 struct StatusView {
     uint8_t family = 0;     // Family value of the active session, 0 when none
@@ -71,6 +83,7 @@ inline uint16_t battery_age_seconds(uint32_t now_ms, uint32_t last_update_ms) {
 std::vector<uint8_t> encode_hello(uint32_t capabilities, std::string_view firmware_version);
 std::vector<uint8_t> encode_status(const StatusView& status);
 std::vector<uint8_t> encode_error(uint8_t offending_type);
+std::vector<uint8_t> encode_bootsel_ack();
 
 // Returns the reply to one request packet, or an empty vector when the packet
 // is not a valid frame (nothing is sent in that case). `status` is only called
@@ -84,9 +97,11 @@ std::vector<uint8_t> handle_request(std::span<const uint8_t> packet, std::string
     }
     switch (frame->type) {
         case kHelloRequest:
-            return encode_hello(kCapStatus | kCapBatteryDetail | kCapInfoReader, firmware_version);
+            return encode_hello(kCapStatus | kCapBatteryDetail | kCapInfoReader | kCapBootsel, firmware_version);
         case kStatusRequest:
             return encode_status(status());
+        case kBootselRequest:
+            return is_bootsel_request(packet) ? encode_bootsel_ack() : encode_error(frame->type);
         default:
             return encode_error(frame->type);
     }

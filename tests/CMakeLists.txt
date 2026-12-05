@@ -106,3 +106,10 @@ add_executable(info_reader_guard_test
 target_include_directories(info_reader_guard_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
 target_compile_options(info_reader_guard_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME info_reader_guard COMMAND info_reader_guard_test)
+
+add_executable(bootsel_timer_test
+    bootsel_timer_test.cpp
+)
+target_include_directories(bootsel_timer_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(bootsel_timer_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME bootsel_timer COMMAND bootsel_timer_test)

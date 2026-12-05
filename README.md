@@ -98,7 +98,7 @@ variables.
 - Dev (`BC250_DEV_LOG=ON`): adds a CDC log port and a 1200-baud-touch reboot
   into BOOTSEL; the device class is `ef/02/01` so `cdc_acm` binds; if USB fails
   to start it reboots into BOOTSEL. A release image cannot be re-flashed by
-  1200-baud touch: use BOOTSEL.
+  1200-baud touch: use the side-channel BOOTSEL request below, or the button.
 
 ## Build
 
@@ -118,7 +118,10 @@ toolchain download link is in `THIRD_PARTY.md`.
 
 Flash by holding BOOTSEL while plugging in the Pico and copying
 `build-pico/bc250_receiver.uf2` to the `RPI-RP2` drive (or
-`picotool load -x build-pico/bc250_receiver.uf2`).
+`picotool load -x build-pico/bc250_receiver.uf2`). Firmware that advertises
+side-channel capability bit 3 can be sent to BOOTSEL without the button:
+`sudo python3 -I tools/side_status.py --bootsel` on the host it is plugged
+into.
 
 ## Host tests
 

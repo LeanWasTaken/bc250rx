@@ -86,8 +86,8 @@ TEST(status_unknown_battery) {
 
 TEST(hello_advertises_battery_capability) {
     const auto f = handle_request(bytes({0xbc, 0x01, 0x01, 0}), "fw", []() { return StatusView{}; });
-    CHECK_EQ(std::vector<uint8_t>(f.begin() + 5, f.begin() + 9), bytes({0x07, 0, 0, 0}));
-    CHECK_EQ(kCapStatus | kCapBatteryDetail | kCapInfoReader, uint32_t{7});
+    CHECK_EQ(std::vector<uint8_t>(f.begin() + 5, f.begin() + 9), bytes({0x0f, 0, 0, 0}));
+    CHECK_EQ(kCapStatus | kCapBatteryDetail | kCapInfoReader | kCapBootsel, uint32_t{0x0f});
 }
 
 TEST(status_never_exceeds_max_frame_for_max_slots) {
@@ -129,7 +129,7 @@ TEST(handle_replies_to_hello_and_status) {
         return StatusView{1, 1, 40, 3, addr(1), {}};
     };
     const auto hello = handle_request(bytes({0xbc, 0x01, 0x01, 0}), "fw", get);
-    CHECK_EQ(hello, encode_hello(kCapStatus | kCapBatteryDetail | kCapInfoReader, "fw"));
+    CHECK_EQ(hello, encode_hello(kCapStatus | kCapBatteryDetail | kCapInfoReader | kCapBootsel, "fw"));
     CHECK_EQ(status_calls, 0);
     const auto st = handle_request(bytes({0xbc, 0x01, 0x02, 0}), "fw", get);
     CHECK_EQ(st, encode_status(StatusView{1, 1, 40, 3, addr(1), {}}));
@@ -160,4 +160,23 @@ TEST(battery_age_is_whole_seconds_and_saturates) {
     CHECK_EQ(battery_age_seconds(0xffffffffu, 0), uint16_t{kBatteryAgeMax});
     // Millisecond counter wrap: 2 s elapsed across 2^32.
     CHECK_EQ(battery_age_seconds(1000, 0xfffffc18u), uint16_t{2});
+}
+
+TEST(bootsel_request_with_magic_is_acknowledged) {
+    auto get = []() { return StatusView{}; };
+    const auto req = bytes({0xbc, 0x01, 0x03, 4, 'B', 'O', 'O', 'T'});
+    CHECK(is_bootsel_request(req));
+    CHECK_EQ(handle_request(req, "fw", get), bytes({0xbc, 0x01, 0x83, 0}));
+}
+
+// A stray or truncated packet must never reboot the receiver.
+TEST(bootsel_request_without_exact_magic_is_rejected) {
+    auto get = []() { return StatusView{}; };
+    for (const auto& req : {bytes({0xbc, 0x01, 0x03, 0}), bytes({0xbc, 0x01, 0x03, 4, 'B', 'O', 'O', 't'}),
+                            bytes({0xbc, 0x01, 0x03, 5, 'B', 'O', 'O', 'T', 0}),
+                            bytes({0xbc, 0x02, 0x03, 4, 'B', 'O', 'O', 'T'})}) {
+        CHECK(!is_bootsel_request(req));
+    }
+    CHECK_EQ(handle_request(bytes({0xbc, 0x01, 0x03, 0}), "fw", get), bytes({0xbc, 0x01, 0xff, 1, 0x03}));
+    CHECK(!is_bootsel_request(bytes({0xbc, 0x01, 0x02, 0})));
 }

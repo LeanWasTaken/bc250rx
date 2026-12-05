@@ -2,6 +2,7 @@
 """Query the receiver's side channel (docs/side-channel.md) over usbfs.
 
 Run as root: sudo python3 -I tools/side_status.py
+With --bootsel it instead reboots the receiver into the USB bootloader.
 Standard library only. Claims vendor interface 1 and leaves the GIP
 interface 0 (and xpad) alone.
 """
@@ -10,6 +11,7 @@ import fcntl
 import os
 import struct
 import sys
+import time
 
 VID, PID = 0x045E, 0x0B12
 IFACE = 1
@@ -72,8 +74,8 @@ def bulk(fd, ep, data=None, length=0):
     return buf.raw[:n]
 
 
-def request(fd, ftype):
-    bulk(fd, EP_OUT, bytes([0xBC, 0x01, ftype, 0]))
+def request(fd, ftype, payload=b""):
+    bulk(fd, EP_OUT, bytes([0xBC, 0x01, ftype, len(payload)]) + payload)
     reply = bulk(fd, EP_IN, length=64)
     if len(reply) < 4 or reply[0] != 0xBC or reply[1] != 0x01 or len(reply) != 4 + reply[3]:
         raise ValueError("malformed reply: %s" % reply.hex())
@@ -84,7 +86,26 @@ def addr_str(b):
     return ":".join("%02x" % x for x in b)
 
 
+def wait_for_bootloader(timeout_s=5.0):
+    """Wait for the RP2040/RP2350 USB bootloader (2e8a:0003 or 2e8a:000f)."""
+    base = "/sys/bus/usb/devices"
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for name in os.listdir(base):
+            if read_attr(os.path.join(base, name, "idVendor")) == "2e8a" and \
+                    read_attr(os.path.join(base, name, "idProduct")) in ("0003", "000f"):
+                print("receiver is in BOOTSEL (%s)" % name)
+                return 0
+        time.sleep(0.1)
+    print("no bootloader appeared within %.0f s" % timeout_s, file=sys.stderr)
+    return 1
+
+
 def main():
+    unknown = [a for a in sys.argv[1:] if a != "--bootsel"]
+    if unknown:
+        print("usage: side_status.py [--bootsel]", file=sys.stderr)
+        return 2
     path, name = find_device()
     if path is None:
         print("no receiver found (045e:0b12 with an ff/00/00 interface)", file=sys.stderr)
@@ -99,6 +120,17 @@ def main():
                 raise ValueError("unexpected HELLO reply type 0x%02x" % t)
             caps = struct.unpack_from("<I", p, 1)[0]
             print("proto %d  capabilities 0x%08x  firmware %s" % (p[0], caps, p[5:].decode("ascii", "replace")))
+            if "--bootsel" in sys.argv[1:]:
+                if not caps & (1 << 3):
+                    print("this firmware has no BOOTSEL request; press BOOTSEL while plugging in", file=sys.stderr)
+                    return 1
+                try:
+                    t, _ = request(fd, 0x03, b"BOOT")
+                    if t != 0x83:
+                        raise ValueError("unexpected BOOTSEL reply type 0x%02x" % t)
+                except OSError:
+                    pass  # the device may drop before the ack is read
+                return wait_for_bootloader()
 
             t, p = request(fd, 0x02)
             if t != 0x82 or len(p) < 11 or len(p) < 11 + 7 * p[10]:
@@ -123,7 +155,10 @@ def main():
                 resets, refused = struct.unpack_from("<HH", p, tail + 3)
                 print("device-info reader resets %d  refused %d" % (resets, refused))
         finally:
-            fcntl.ioctl(fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", IFACE))
+            try:
+                fcntl.ioctl(fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", IFACE))
+            except OSError:
+                pass  # already gone after --bootsel
     finally:
         os.close(fd)
     return 0

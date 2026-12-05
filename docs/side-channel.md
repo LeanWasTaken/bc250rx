@@ -1,7 +1,8 @@
 # Side channel protocol v1
 
-A read-only status channel next to the Xbox GIP interface. It carries no
-input, no rumble and no secrets: pairing keys never leave the receiver.
+A status channel next to the Xbox GIP interface. Its only command reboots
+the receiver into the USB bootloader for flashing. It carries no input, no
+rumble and no secrets: pairing keys never leave the receiver.
 
 ## Transport
 
@@ -46,6 +47,8 @@ the packet is ignored: the receiver sends no reply.
 | `0x81` | HELLO reply | receiver to host | see below |
 | `0x02` | STATUS request | host to receiver | empty |
 | `0x82` | STATUS reply | receiver to host | see below |
+| `0x03` | BOOTSEL request | host to receiver | ASCII `BOOT` (4 bytes) |
+| `0x83` | BOOTSEL reply | receiver to host | empty |
 | `0xFF` | ERROR | receiver to host | `u8` offending request type |
 
 Any other request type is answered with ERROR carrying that type.
@@ -55,7 +58,7 @@ Any other request type is answered with ERROR carrying that type.
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 1 | `proto`, currently 1 |
-| 1 | 4 | capabilities, `u32`; bit 0 = STATUS supported, bit 1 = STATUS carries battery detail, bit 2 = STATUS carries device-info reader counters |
+| 1 | 4 | capabilities, `u32`; bit 0 = STATUS supported, bit 1 = STATUS carries battery detail, bit 2 = STATUS carries device-info reader counters, bit 3 = BOOTSEL supported |
 | 5 | 0..32 | firmware version, ASCII, not terminated (the rest of the payload) |
 
 The firmware version is `git describe --tags --always` plus `-dirty` when
@@ -111,6 +114,17 @@ address and family are reported; link keys and other bond data are never
 included.
 
 The largest STATUS frame is 50 bytes.
+
+### BOOTSEL request (`0x03`)
+
+Reboots the receiver into the RP2040/RP2350 USB bootloader (BOOTSEL mass
+storage), so new firmware can be copied without pressing the button. The
+payload must be exactly the four ASCII bytes `BOOT`; any other payload is
+answered with ERROR and nothing happens. The receiver sends the empty
+BOOTSEL reply, then reboots about 50 ms after it has left (at most 500 ms
+after the request if the host never reads it). The controller session and
+both USB interfaces disappear, and the device comes back as `2e8a:0003`.
+Pairing slots are kept.
 
 ## Versioning
 

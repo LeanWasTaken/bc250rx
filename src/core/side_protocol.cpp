@@ -28,6 +28,13 @@ std::optional<Frame> parse_frame(std::span<const uint8_t> bytes) {
     return Frame{bytes[2], bytes.subspan(kHeaderLen)};
 }
 
+bool is_bootsel_request(std::span<const uint8_t> packet) {
+    const auto frame = parse_frame(packet);
+    return frame && frame->type == kBootselRequest && frame->payload.size() == sizeof(kBootselMagic) &&
+           std::equal(frame->payload.begin(), frame->payload.end(), kBootselMagic,
+                      [](uint8_t a, char b) { return a == static_cast<uint8_t>(b); });
+}
+
 std::vector<uint8_t> encode_hello(uint32_t capabilities, std::string_view firmware_version) {
     const std::string_view v = firmware_version.substr(0, kMaxVersionLen);
     auto out = start(kHelloReply, 5 + v.size());
@@ -61,6 +68,8 @@ std::vector<uint8_t> encode_status(const StatusView& s) {
     out.push_back(static_cast<uint8_t>(s.info_refused >> 8));
     return out;
 }
+
+std::vector<uint8_t> encode_bootsel_ack() { return start(kBootselReply, 0); }
 
 std::vector<uint8_t> encode_error(uint8_t offending_type) {
     auto out = start(kError, 1);

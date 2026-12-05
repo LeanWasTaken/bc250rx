@@ -8,9 +8,11 @@
 #include "bc250/version.hpp"
 #include "bt/platform.hpp"
 #include "board/board.hpp"
+#include "core/bootsel_timer.hpp"
 #include "core/power_policy.hpp"
 #include "core/side_protocol.hpp"
 #include "core/supervisor.hpp"
+#include "pico/bootrom.h"
 #include "pico/stdlib.h"
 #include "tusb.h"
 #include "usb/gip_driver.hpp"
@@ -21,7 +23,6 @@ extern "C" {
 }
 
 #if BC250_DEV_LOG
-#include "pico/bootrom.h"
 #include "pico/stdio/driver.h"
 #endif
 
@@ -142,12 +143,26 @@ void side_flush() {
     }
 }
 
+bc250::BootselTimer g_bootsel;
+
+void bootsel_poll(uint32_t now) {
+    if (g_bootsel.due(now, g_side_reply_len == 0)) {
+        reset_usb_boot(0, 0);
+    }
+}
+
 // Runs from tud_task: build the reply, try to send it, otherwise keep it for
 // the poll. Never blocks.
 void on_side_request(std::span<const uint8_t> packet) {
+    if (g_bootsel.pending()) {
+        return;  // a newer reply would replace the BOOTSEL ack the host waits for
+    }
     const auto reply = bc250::side::handle_request(packet, config::kFirmwareVersion, side_status);
     if (reply.empty() || reply.size() > g_side_reply.size()) {
         return;
+    }
+    if (bc250::side::is_bootsel_request(packet)) {
+        g_bootsel.request(board::now_ms());
     }
     std::copy(reply.begin(), reply.end(), g_side_reply.begin());
     g_side_reply_len = reply.size();
@@ -200,6 +215,7 @@ void usb_poll(btstack_timer_source_t* timer) {
     power_poll(now);
     bc250::usb::gip_poll(now);
     side_flush();
+    bootsel_poll(now);
     btstack_run_loop_set_timer(timer, 1);
     btstack_run_loop_add_timer(timer);
 }

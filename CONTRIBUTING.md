@@ -134,9 +134,11 @@ built on SemVer and Conventional Commits.
   automatic ones still waiting; a manually requested candidate is kept. A
   pre-release is made from `main` with the workflow's *Run workflow* button and
   a version such as `v0.2.0-rc.1`.
-- **Approving.** The click means the build from that run was flashed and the
-  listed hardware checks passed. The firmware reports exactly the released
-  version over the side channel.
+- **Approving.** The click means the release build named in the run summary
+  (artifact `bc250rx-release`, with its SHA-256) was flashed and the listed
+  hardware checks passed. After approval the workflow checks the version again,
+  and that it ships that exact file, before it creates the release. The
+  firmware reports exactly the released version over the side channel.
 - **Compatibility is tested.** `tests/compat_test.cpp` holds the bytes a
   released firmware stored and the requests a released tool sends. If it fails,
   the change is breaking: add a migration so the old bytes still read, or mark

@@ -1,0 +1,269 @@
+"""Host test for release.py (tag checks and release notes).
+
+Run: python3 -I tools/test_release.py
+"""
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SPEC = importlib.util.spec_from_file_location("release", os.path.join(HERE, "release.py"))
+release = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(release)
+
+V = release.parse_tag
+
+
+class ParseTag(unittest.TestCase):
+    def test_final_and_rc_tags(self):
+        self.assertEqual(V("v0.1.0"), release.Version(0, 1, 0, None))
+        self.assertEqual(V("v12.0.30"), release.Version(12, 0, 30, None))
+        self.assertEqual(V("v0.2.0-rc.3"), release.Version(0, 2, 0, 3))
+
+    def test_malformed_tags_are_rejected(self):
+        for bad in ("0.1.0", "v1", "v1.2", "v1.2.3.4", "v01.2.3", "v1.02.3", "v1.2.03",
+                    "v1.2.3-rc.0", "v1.2.3-rc", "v1.2.3-beta.1", "v1.2.3-rc.1+x", "V1.2.3", "v1.2.3 "):
+            with self.assertRaises(release.ReleaseError, msg=bad):
+                V(bad)
+
+    def test_an_rc_sorts_below_its_final_and_above_older_releases(self):
+        order = ["v0.1.0", "v0.2.0-rc.1", "v0.2.0-rc.2", "v0.2.0", "v0.10.0", "v1.0.0-rc.1", "v1.0.0"]
+        keys = [V(t).key() for t in order]
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(len(set(keys)), len(keys))
+
+    def test_str_round_trips(self):
+        for t in ("v0.1.0", "v0.2.0-rc.3", "v10.20.30"):
+            self.assertEqual(str(V(t)), t)
+
+
+class Breaking(unittest.TestCase):
+    def test_bang_after_type_or_scope(self):
+        for msg in ("feat!: drop the old record", "fix(flash)!: new layout", "refactor(a-b)!: x"):
+            self.assertTrue(release.is_breaking(msg), msg)
+
+    def test_footer(self):
+        self.assertTrue(release.is_breaking("feat: x\n\nwhy\n\nBREAKING CHANGE: flash layout"))
+        self.assertTrue(release.is_breaking("feat: x\n\nBREAKING-CHANGE: flash layout"))
+
+    def test_ordinary_commits_are_not_breaking(self):
+        for msg in ("feat: add idle shutoff", "fix(usb): handle a stall", "docs: mention BREAKING CHANGE rules",
+                    "feat: wow!", "chore: a ! b\n\nsome body mentioning BREAKING CHANGE: inline"):
+            self.assertFalse(release.is_breaking(msg), msg)
+
+
+class Verify(unittest.TestCase):
+    """verify_tag(tag, other_tags, breaking_since_base, v1_validated) -> None or raises."""
+
+    def check(self, tag, others=(), breaking=False, v1="false"):
+        return release.verify_tag(tag, list(others), breaking, v1)
+
+    def test_first_release_is_accepted(self):
+        self.check("v0.1.0")
+        self.check("v0.1.0-rc.1")
+
+    def test_must_be_higher_than_every_other_tag(self):
+        self.check("v0.1.1", ["v0.1.0"])
+        with self.assertRaisesRegex(release.ReleaseError, "not higher"):
+            self.check("v0.1.0", ["v0.1.0"])
+        with self.assertRaisesRegex(release.ReleaseError, "not higher"):
+            self.check("v0.1.0", ["v0.2.0"])
+        with self.assertRaisesRegex(release.ReleaseError, "not higher"):
+            self.check("v0.2.0-rc.1", ["v0.2.0"])
+        self.check("v0.2.0", ["v0.2.0-rc.1", "v0.1.0"])
+
+    def test_non_release_tags_among_the_others_are_ignored(self):
+        self.check("v0.1.0", ["nightly", "battery-presquash", "v1"])
+
+    def test_breaking_change_needs_a_minor_bump_on_0x(self):
+        self.check("v0.2.0", ["v0.1.0"], breaking=True)
+        self.check("v0.2.0-rc.1", ["v0.1.0"], breaking=True)
+        with self.assertRaisesRegex(release.ReleaseError, "breaking"):
+            self.check("v0.1.1", ["v0.1.0"], breaking=True)
+        with self.assertRaisesRegex(release.ReleaseError, "breaking"):
+            self.check("v0.1.1-rc.1", ["v0.1.0"], breaking=True)
+
+    def test_breaking_change_from_a_final_after_its_rc_is_judged_against_the_last_final(self):
+        self.check("v0.2.0", ["v0.1.0", "v0.2.0-rc.1"], breaking=True)
+        with self.assertRaisesRegex(release.ReleaseError, "breaking"):
+            self.check("v0.1.1", ["v0.1.0", "v0.1.1-rc.1"], breaking=True)
+
+    def test_breaking_change_needs_a_major_bump_from_1x(self):
+        self.check("v2.0.0", ["v1.4.0"], breaking=True, v1="true")
+        with self.assertRaisesRegex(release.ReleaseError, "breaking"):
+            self.check("v1.5.0", ["v1.4.0"], breaking=True, v1="true")
+
+    def test_breaking_change_is_irrelevant_for_the_first_release(self):
+        self.check("v0.1.0", [], breaking=True)
+
+    def test_major_one_is_locked_until_validated(self):
+        for tag in ("v1.0.0", "v1.0.0-rc.1", "v2.3.4"):
+            with self.assertRaisesRegex(release.ReleaseError, "V1_VALIDATED"):
+                self.check(tag, ["v0.9.0"])
+        for flag in ("", "false", "True", "yes", "1"):
+            with self.assertRaisesRegex(release.ReleaseError, "V1_VALIDATED"):
+                self.check("v1.0.0", ["v0.9.0"], v1=flag)
+        self.check("v1.0.0", ["v0.9.0"], v1="true")
+
+    def test_the_lock_does_not_touch_0x(self):
+        self.check("v0.99.0", ["v0.98.0"], v1="")
+
+
+class Notes(unittest.TestCase):
+    COMMITS = [
+        ("aaaaaaa1", "feat(idle): switch idle controllers off", ""),
+        ("bbbbbbb2", "fix(usb): handle a stall", ""),
+        ("ccccccc3", "docs: restructure the README", ""),
+        ("ddddddd4", "refactor!: new flash layout", ""),
+        ("eeeeeee5", "perf: faster scan", ""),
+        ("fffffff6", "feat: new thing", "BREAKING CHANGE: pairings are lost"),
+        ("1111111a", "wip stuff without a type", ""),
+    ]
+
+    def notes(self, tag="v0.2.0", commits=None, sha="ab" * 32):
+        return release.build_notes(tag, self.COMMITS if commits is None else commits, sha)
+
+    def test_groups_in_a_fixed_order(self):
+        text = self.notes()
+        order = [text.index(h) for h in ("## Breaking changes", "## Features", "## Fixes", "## Other changes")]
+        self.assertEqual(order, sorted(order))
+
+    def test_commits_land_in_the_right_group_with_short_hashes(self):
+        text = self.notes()
+        section = {}
+        for block in text.split("## ")[1:]:
+            title, _, body = block.partition("\n")
+            section[title] = body
+        self.assertIn("refactor!: new flash layout (ddddddd)", section["Breaking changes"])
+        self.assertIn("feat: new thing (fffffff)", section["Breaking changes"])
+        self.assertNotIn("feat: new thing", section["Features"])
+        self.assertIn("feat(idle): switch idle controllers off (aaaaaaa)", section["Features"])
+        self.assertIn("fix(usb): handle a stall (bbbbbbb)", section["Fixes"])
+        self.assertIn("perf: faster scan (eeeeeee)", section["Fixes"])
+        self.assertIn("docs: restructure the README (ccccccc)", section["Other changes"])
+        self.assertIn("wip stuff without a type (1111111)", section["Other changes"])
+
+    def test_empty_groups_are_omitted(self):
+        text = self.notes(commits=[("aaaaaaa1", "fix: a bug", "")])
+        self.assertNotIn("## Breaking changes", text)
+        self.assertNotIn("## Features", text)
+        self.assertIn("## Fixes", text)
+
+    def test_no_commits_still_produces_the_footer(self):
+        text = self.notes(commits=[])
+        self.assertNotIn("##  ", text)
+        self.assertIn("RPI-RP2", text)
+
+    def test_footer_has_flashing_steps_checksum_and_asset_name(self):
+        text = self.notes()
+        self.assertIn("bc250rx-v0.2.0.uf2", text)
+        self.assertIn("BOOTSEL", text)
+        self.assertIn("ab" * 32, text)
+        self.assertIn("SHA-256", text)
+
+    def test_0x_releases_carry_the_validation_caveat_and_1x_do_not(self):
+        self.assertIn("hardware validation", self.notes("v0.2.0"))
+        self.assertNotIn("hardware validation", self.notes("v1.0.0"))
+
+    def test_rc_is_marked_as_a_test_build(self):
+        self.assertIn("release candidate", self.notes("v0.2.0-rc.1"))
+        self.assertNotIn("release candidate", self.notes("v0.2.0"))
+
+
+def git(repo, *args):
+    env = {
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        "PATH": os.environ.get("PATH", ""), "HOME": repo,
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+    return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True, env=env).stdout
+
+
+class RepoIntegration(unittest.TestCase):
+    """The git-reading parts, against a throwaway repository."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = self.tmp.name
+        git(self.repo, "init", "-q", "-b", "main")
+        self.n = 0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def commit(self, message):
+        self.n += 1
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", message)
+
+    def test_range_collects_commits_since_the_last_final_release(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("fix: two")
+        self.commit("feat!: three")
+        git(self.repo, "tag", "v0.2.0-rc.1")
+        self.commit("fix: four")
+        git(self.repo, "tag", "v0.2.0")
+        base, commits = release.commits_since_last_final(self.repo, "v0.2.0")
+        self.assertEqual(base, "v0.1.0")
+        self.assertEqual([c[1] for c in commits], ["fix: four", "feat!: three", "fix: two"])
+        self.assertTrue(all(len(c[0]) == 40 for c in commits))
+
+    def test_first_release_covers_the_whole_history(self):
+        self.commit("feat: one")
+        self.commit("fix: two")
+        git(self.repo, "tag", "v0.1.0")
+        base, commits = release.commits_since_last_final(self.repo, "v0.1.0")
+        self.assertIsNone(base)
+        self.assertEqual(len(commits), 2)
+
+    def test_the_tagged_commit_must_be_on_main(self):
+        self.commit("feat: one")
+        git(self.repo, "checkout", "-q", "-b", "side")
+        self.commit("feat: off main")
+        git(self.repo, "tag", "v0.1.0")
+        with self.assertRaisesRegex(release.ReleaseError, "not on main"):
+            release.require_on_branch(self.repo, "v0.1.0", "main")
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "merge", "-q", "--ff-only", "side")
+        release.require_on_branch(self.repo, "v0.1.0", "main")
+
+    def test_check_runs_end_to_end(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("feat!: break")
+        git(self.repo, "tag", "v0.1.1")
+        with self.assertRaisesRegex(release.ReleaseError, "breaking"):
+            release.check(self.repo, "v0.1.1", "main", "false")
+        git(self.repo, "tag", "v0.2.0")
+        release.check(self.repo, "v0.2.0", "main", "false")
+
+
+class Cli(unittest.TestCase):
+    def run_cli(self, *args, env=None):
+        merged = {"PATH": os.environ.get("PATH", "")}
+        merged.update(env or {})
+        return subprocess.run([sys.executable, "-I", os.path.join(HERE, "release.py"), *args],
+                              capture_output=True, text=True, env=merged)
+
+    def test_bad_tag_exits_nonzero_with_a_message(self):
+        result = self.run_cli("check", "--tag", "1.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1.0", result.stderr)
+
+    def test_notes_prints_markdown(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "feat: hello")
+            git(repo, "tag", "v0.1.0")
+            result = self.run_cli("notes", "--tag", "v0.1.0", "--repo", repo, "--sha256", "cd" * 32)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("feat: hello", result.stdout)
+        self.assertIn("cd" * 32, result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

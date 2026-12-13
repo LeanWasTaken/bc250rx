@@ -213,3 +213,7 @@ add_test(NAME idle_store COMMAND idle_store_test)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME side_status_py
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_LIST_DIR}/../tools/test_side_status.py)
+
+# Host tool test: release tag checks and release notes (tools/release.py).
+add_test(NAME release_py
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_LIST_DIR}/../tools/test_release.py)

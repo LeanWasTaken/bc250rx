@@ -124,6 +124,13 @@ def _tags(repo: str) -> List[str]:
     return _git_ok(repo, "tag", "--list", "v*").split()
 
 
+def _history(repo: str, released: Optional[Sequence[str]]) -> List[str]:
+    """The release history: the published releases when the caller knows them
+    (the workflow passes GitHub's list), otherwise every version tag. A tag that
+    was never published, such as a stray one, must not move the baseline."""
+    return list(released) if released is not None else _tags(repo)
+
+
 def _log(repo: str, base: Optional[str], ref: str) -> List[Commit]:
     span = f"{base}..{ref}" if base else ref
     out = _git_ok(repo, "log", "--format=%H%x1f%s%x1f%b%x1e", span)
@@ -136,11 +143,12 @@ def _log(repo: str, base: Optional[str], ref: str) -> List[Commit]:
     return commits
 
 
-def commits_since_last_final(repo: str, tag: str, ref: Optional[str] = None) -> Tuple[Optional[str], List[Commit]]:
-    """The previous final release tag below `tag` (None for the first release) and
+def commits_since_last_final(repo: str, tag: str, ref: Optional[str] = None,
+                             released: Optional[Sequence[str]] = None) -> Tuple[Optional[str], List[Commit]]:
+    """The previous final release below `tag` (None for the first release) and
     the commits after it up to `ref` (default: the tag itself), newest first."""
     version = parse_tag(tag)
-    finals = [v for v in _release_versions(_tags(repo)) if v.rc is None and v.key() < version.key()]
+    finals = [v for v in _release_versions(_history(repo, released)) if v.rc is None and v.key() < version.key()]
     base = str(max(finals, key=lambda v: v.key())) if finals else None
     return base, _log(repo, base, ref or tag)
 
@@ -153,13 +161,15 @@ def require_on_branch(repo: str, ref: str, branch: str) -> None:
         raise ReleaseError(f"cannot compare {ref} with {branch}: {result.stderr.strip()}")
 
 
-def check(repo: str, tag: str, branch: str, v1_validated: str, ref: Optional[str] = None) -> None:
+def check(repo: str, tag: str, branch: str, v1_validated: str, ref: Optional[str] = None,
+          released: Optional[Sequence[str]] = None) -> None:
     parse_tag(tag)
+    # Any existing tag of that name is a conflict, published or not.
     if ref is not None and tag in _tags(repo):
         raise ReleaseError(f"{tag} already exists; a released version is never reused")
     require_on_branch(repo, ref or tag, branch)
-    others = [t for t in _tags(repo) if t != tag]
-    _, commits = commits_since_last_final(repo, tag, ref)
+    others = [t for t in _history(repo, released) if t != tag]
+    _, commits = commits_since_last_final(repo, tag, ref, released)
     breaking = any(is_breaking(f"{subject}\n\n{body}") for _, subject, body in commits)
     verify_tag(tag, others, breaking, v1_validated)
 
@@ -194,9 +204,10 @@ def next_version(base: Optional[Version], commits: Sequence[Commit]) -> Optional
     return Version(base.major, base.minor, base.patch + 1, None)
 
 
-def propose(repo: str, ref: str) -> Optional[Tuple[str, Optional[str], List[Commit]]]:
-    """(tag, previous final tag, commits since it) to propose for `ref`, or None."""
-    finals = [v for v in _release_versions(_tags(repo)) if v.rc is None]
+def propose(repo: str, ref: str,
+            released: Optional[Sequence[str]] = None) -> Optional[Tuple[str, Optional[str], List[Commit]]]:
+    """(tag, previous final release, commits since it) to propose for `ref`, or None."""
+    finals = [v for v in _release_versions(_history(repo, released)) if v.rc is None]
     base = max(finals, key=lambda v: v.key()) if finals else None
     base_tag = str(base) if base else None
     commits = _log(repo, base_tag, ref)
@@ -206,26 +217,58 @@ def propose(repo: str, ref: str) -> Optional[Tuple[str, Optional[str], List[Comm
     return str(version), base_tag, commits
 
 
+def changed_paths(repo: str, base: Optional[str], ref: str) -> List[str]:
+    """Files changed since `base`; every file in `ref` for the first release."""
+    if base is None:
+        out = _git_ok(repo, "ls-tree", "-r", "--name-only", ref)
+    else:
+        out = _git_ok(repo, "diff", "--name-only", base, ref)
+    return sorted(out.split("\n")[:-1]) if out else []
+
+
 # Commit types that can change what the firmware does.
 _FIRMWARE_TYPES = {"feat", "fix", "perf", "refactor", "revert", "build"}
 
-_BASELINE_CHECKS = [
+# Paths that cannot change the firmware. Anything else counts as firmware, so
+# an unexpected file errs towards checking on hardware.
+_NOT_FIRMWARE_DIRS = ("docs/", "tests/", "tools/", ".github/")
+_NOT_FIRMWARE_FILES = {"LICENSE", ".gitignore", ".clang-format"}
+
+_UPGRADE_CHECKS = [
     "Flash the build over the previous release: pairings and settings survive.",
     "Reconnect a paired controller of each family you own: input reaches the host.",
 ]
+_FIRST_RELEASE_CHECKS = [
+    "This is the first release: flash it and pair a controller of each family you own from scratch.",
+    "Pairings and settings survive a power cycle, and input reaches the host.",
+]
 
-_SCOPE_CHECKS = [
-    (("bt", "ble"), "Bluetooth: reconnect after a power cycle and after the controller has been idle."),
-    (("usb",), "USB: the host enumerates the receiver and a game or `evtest` sees input."),
-    (("idle",), "Idle shutoff: a short timeout powers the controller off, and it comes back "
-                "with its PS or Xbox button."),
-    (("receiver",), "Receiver: pair a new controller and switch between the two families."),
-    (("power",), "Power button: a controller press wakes or powers the host as configured."),
+# (commit scopes, path prefixes, check)
+_AREA_CHECKS = [
+    (("bt", "ble"), ("src/bt/",),
+     "Bluetooth: reconnect after a power cycle and after the controller has been idle."),
+    (("usb",), ("src/usb/",),
+     "USB: the host enumerates the receiver and a game or `evtest` sees input."),
+    (("idle",), ("src/core/idle",),
+     "Idle shutoff: a short timeout powers the controller off, and it comes back with its PS or Xbox button."),
+    (("receiver",), ("src/core/pairing", "src/core/identity"),
+     "Receiver: pair a new controller and switch between the two families."),
+    (("power",), ("src/core/power",),
+     "Power button: a controller press wakes or powers the host as configured."),
 ]
 
 
-def hardware_checks(commits: Sequence[Commit]) -> List[str]:
-    """The hardware checks the owner should do before approving, from what changed."""
+def _is_firmware_path(path: str) -> bool:
+    if path.startswith(_NOT_FIRMWARE_DIRS) or path in _NOT_FIRMWARE_FILES:
+        return False
+    return not path.endswith(".md")
+
+
+def hardware_checks(commits: Sequence[Commit], paths: Sequence[str] = (),
+                    first_release: bool = False) -> List[str]:
+    """The hardware checks the owner should do before approving. Both the commit
+    labels and the changed paths count, so a mislabelled firmware change still
+    gets its checks."""
     scopes = set()
     firmware = False
     for _, subject, _ in commits:
@@ -234,22 +277,23 @@ def hardware_checks(commits: Sequence[Commit]) -> List[str]:
             firmware = True
             if match.group(2):
                 scopes.add(match.group(2)[1:-1])
-    if not firmware:
+    firmware_paths = [p for p in paths if _is_firmware_path(p)]
+    if not firmware and not firmware_paths:
         return ["No hardware check needed: nothing since the last release can change the firmware."]
-    checks = list(_BASELINE_CHECKS)
-    for names, text in _SCOPE_CHECKS:
-        if scopes.intersection(names):
+    checks = list(_FIRST_RELEASE_CHECKS if first_release else _UPGRADE_CHECKS)
+    for names, prefixes, text in _AREA_CHECKS:
+        if scopes.intersection(names) or any(p.startswith(prefixes) for p in firmware_paths):
             checks.append(text)
     return checks
 
 
-def build_summary(tag: str, base: Optional[str], commits: Sequence[Commit]) -> str:
+def build_summary(tag: str, base: Optional[str], commits: Sequence[Commit], paths: Sequence[str] = ()) -> str:
     lines = [f"## Proposed release {tag}", ""]
     lines.append(f"Previous release: {base}." if base else "This is the first release.")
     lines += ["", f"{len(commits)} commit(s) since then:", ""]
     lines += [f"- {subject} ({commit_hash[:7]})" for commit_hash, subject, _ in commits]
     lines += ["", "### Check on hardware before approving", ""]
-    lines += [f"- [ ] {check}" for check in hardware_checks(commits)]
+    lines += [f"- [ ] {check}" for check in hardware_checks(commits, paths, first_release=base is None)]
     lines += ["", "Flash the `.uf2` from this run's artifacts, then Approve in the `release` "
               "environment (Review deployments). Rejecting publishes nothing."]
     return "\n".join(lines) + "\n"
@@ -297,6 +341,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for name in ("check", "notes", "summary", "next"):
         cmd = sub.add_parser(name, allow_abbrev=False)
         cmd.add_argument("--repo", default=".")
+        cmd.add_argument("--released", help="file listing the published release tags, one per line; "
+                                            "default: every version tag")
         if name != "next":
             cmd.add_argument("--tag", required=True)
             cmd.add_argument("--ref", help="the commit to release, when the tag does not exist yet")
@@ -305,24 +351,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.choices["notes"].add_argument("--sha256", required=True)
     args = parser.parse_args(argv)
     try:
+        released = None
+        if args.released:
+            with open(args.released, encoding="utf-8") as f:
+                released = f.read().split()
         if args.command == "next":
-            proposal = propose(args.repo, args.ref)
+            proposal = propose(args.repo, args.ref, released)
             if proposal:
                 print(proposal[0])
         elif args.command == "check":
-            check(args.repo, args.tag, args.branch, os.environ.get("V1_VALIDATED", ""), args.ref)
+            check(args.repo, args.tag, args.branch, os.environ.get("V1_VALIDATED", ""), args.ref, released)
             print(f"{args.tag}: ok")
         elif args.command == "summary":
             parse_tag(args.tag)
-            base, commits = commits_since_last_final(args.repo, args.tag, args.ref)
-            sys.stdout.write(build_summary(args.tag, base, commits))
+            base, commits = commits_since_last_final(args.repo, args.tag, args.ref, released)
+            paths = changed_paths(args.repo, base, args.ref or args.tag)
+            sys.stdout.write(build_summary(args.tag, base, commits, paths))
         else:
             if not _SHA256.fullmatch(args.sha256):
                 raise ReleaseError("--sha256 must be 64 lowercase hex digits")
             parse_tag(args.tag)
-            _, commits = commits_since_last_final(args.repo, args.tag, args.ref)
+            _, commits = commits_since_last_final(args.repo, args.tag, args.ref, released)
             sys.stdout.write(build_notes(args.tag, commits, args.sha256))
-    except ReleaseError as err:
+    except (ReleaseError, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
     return 0

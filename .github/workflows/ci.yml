@@ -6,6 +6,11 @@ on:
   pull_request:
   # The release workflow runs the same checks and builds before publishing.
   workflow_call:
+    inputs:
+      version:
+        description: Version the firmware reports; empty uses git describe
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -58,17 +63,22 @@ jobs:
           rm "$archive"
 
       - name: Build
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           cmake -S . -B build -G Ninja \
             -DPICO_TOOLCHAIN_PATH="$PWD/.toolchain/arm-gnu-14.2" \
-            -DBC250_DEV_LOG=${{ matrix.build == 'dev' && 'ON' || 'OFF' }}
+            -DBC250_DEV_LOG=${{ matrix.build == 'dev' && 'ON' || 'OFF' }} \
+            -DBC250_RELEASE_VERSION="$RELEASE_VERSION"
           ninja -C build
 
       - name: Name the build after its version
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           # `git describe` is the version the firmware reports over the side
           # channel: a tag such as v0.1.0, or v0.1.0-14-gabc1234 between tags.
-          version=$(git describe --tags --always)
+          version=${RELEASE_VERSION:-$(git describe --tags --always)}
           mkdir dist
           cp build/bc250_receiver.uf2 "dist/bc250rx-$version-${{ matrix.build }}.uf2"
 

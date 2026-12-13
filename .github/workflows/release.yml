@@ -1,49 +1,100 @@
 name: Release
 
-# Pushing a vMAJOR.MINOR.PATCH tag (or -rc.N) builds and checks the release,
-# then waits for the owner's approval of the `release` environment before it
-# publishes. See the Releases section of CONTRIBUTING.md.
+# Every push to main that holds a feature, a fix or a breaking change proposes
+# the next version: the workflow works the number out from the commit types,
+# builds and tests that commit, and shows the commits and the hardware checks
+# in the run summary. It then waits for the owner to approve the `release`
+# environment; only then is the release created. A newer proposal retires an
+# older one that is still waiting. See the Releases section of CONTRIBUTING.md.
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release candidate or forced version (vX.Y.Z or vX.Y.Z-rc.N); empty uses the proposed one
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 jobs:
-  verify:
+  propose:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Check the tag
+      - name: Work out the version
+        id: version
         env:
+          INPUT_VERSION: ${{ inputs.version }}
           # Unset until the owner has validated the receiver on hardware; while
-          # unset, tags of major version 1 and above are refused.
+          # unset, versions of major 1 and above are refused.
           V1_VALIDATED: ${{ vars.V1_VALIDATED }}
-        run: python3 -I tools/release.py check --tag "$GITHUB_REF_NAME"
+        run: |
+          tag="$INPUT_VERSION"
+          if [ -z "$tag" ]; then
+            tag=$(python3 -I tools/release.py next --ref "$GITHUB_SHA")
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -z "$tag" ]; then
+            echo "Nothing to release: no feature, fix or breaking change since the last release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 -I tools/release.py check --tag "$tag" --ref "$GITHUB_SHA" --branch origin/main
+          python3 -I tools/release.py summary --tag "$tag" --ref "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retire older proposals
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Runs paused for approval have the status "waiting"; one that was
+          # approved is already running and is left alone.
+          gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --status waiting \
+            --json databaseId --jq '.[].databaseId' |
+            grep -vx "$GITHUB_RUN_ID" |
+            while read -r id; do gh run cancel -R "$GITHUB_REPOSITORY" "$id"; done
 
   ci:
-    needs: verify
+    needs: propose
+    if: needs.propose.outputs.tag != ''
     uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.propose.outputs.tag }}
 
   publish:
-    needs: [verify, ci]
+    needs: [propose, ci]
     runs-on: ubuntu-24.04
     # The environment requires the owner's approval before this job starts.
     environment: release
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.propose.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Check this is still the newest commit
+        run: |
+          git fetch --quiet origin main
+          if [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]; then
+            echo "main has moved on since this proposal; approve the newer run instead." >&2
+            exit 1
+          fi
 
       - uses: actions/download-artifact@v4
         with:
@@ -52,27 +103,32 @@ jobs:
 
       - name: Name the release files
         run: |
-          mv dist/*.uf2 "dist/bc250rx-$GITHUB_REF_NAME.uf2"
+          mv dist/*.uf2 "dist/bc250rx-$TAG.uf2"
           cd dist
-          sha256sum "bc250rx-$GITHUB_REF_NAME.uf2" > "bc250rx-$GITHUB_REF_NAME.uf2.sha256"
+          sha256sum "bc250rx-$TAG.uf2" > "bc250rx-$TAG.uf2.sha256"
 
       - name: Write the release notes
         run: |
-          sha=$(cut -d' ' -f1 "dist/bc250rx-$GITHUB_REF_NAME.uf2.sha256")
-          python3 -I tools/release.py notes --tag "$GITHUB_REF_NAME" --sha256 "$sha" > notes.md
+          sha=$(cut -d' ' -f1 "dist/bc250rx-$TAG.uf2.sha256")
+          python3 -I tools/release.py notes --tag "$TAG" --ref "$GITHUB_SHA" --sha256 "$sha" > notes.md
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           flags=()
-          case "$GITHUB_REF_NAME" in
+          case "$TAG" in
             *-rc.*) flags+=(--prerelease) ;;
           esac
-          gh release create "$GITHUB_REF_NAME" \
-            "dist/bc250rx-$GITHUB_REF_NAME.uf2" \
-            "dist/bc250rx-$GITHUB_REF_NAME.uf2.sha256" \
-            --verify-tag \
-            --title "bc250rx $GITHUB_REF_NAME" \
+          # A draft first, with every file attached, then published: with
+          # immutable releases switched on, a published release can no longer
+          # be changed.
+          gh release create "$TAG" \
+            "dist/bc250rx-$TAG.uf2" \
+            "dist/bc250rx-$TAG.uf2.sha256" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "bc250rx $TAG" \
             --notes-file notes.md \
             "${flags[@]}"
+          gh release edit "$TAG" --draft=false

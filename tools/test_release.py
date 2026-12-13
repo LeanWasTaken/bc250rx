@@ -350,6 +350,13 @@ class RepoIntegration(unittest.TestCase):
         tag, base, commits = release.propose(self.repo, "HEAD")
         self.assertEqual((tag, base, len(commits)), ("v0.1.0", None, 1))
 
+    def test_check_refuses_a_ref_for_a_tag_that_already_exists(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("feat: two")
+        with self.assertRaisesRegex(release.ReleaseError, "already exists"):
+            release.check(self.repo, "v0.1.0", "main", "false", ref="HEAD")
+
     def test_check_accepts_a_ref_for_a_tag_that_does_not_exist_yet(self):
         self.commit("feat: one")
         git(self.repo, "tag", "v0.1.0")

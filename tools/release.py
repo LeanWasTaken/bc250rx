@@ -155,6 +155,8 @@ def require_on_branch(repo: str, ref: str, branch: str) -> None:
 
 def check(repo: str, tag: str, branch: str, v1_validated: str, ref: Optional[str] = None) -> None:
     parse_tag(tag)
+    if ref is not None and tag in _tags(repo):
+        raise ReleaseError(f"{tag} already exists; a released version is never reused")
     require_on_branch(repo, ref or tag, branch)
     others = [t for t in _tags(repo) if t != tag]
     _, commits = commits_since_last_final(repo, tag, ref)

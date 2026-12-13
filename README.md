@@ -90,8 +90,8 @@ is meant to keep your settings and pairings.
 
 Every push to `main` is also built by
 [CI](https://github.com/LeanWasTaken/bc250rx/actions/workflows/ci.yml). Open a
-run to download its `.uf2` files, which are kept for 30 days; GitHub asks you to
-sign in for that. The firmware reports its version over the side channel, and
+run to download its `.uf2` files, which are kept for 14 days (7 for the
+developer build); GitHub asks you to sign in for that. The firmware reports its version over the side channel, and
 `tools/side_status.py` prints it. How releases are cut is described in
 [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 

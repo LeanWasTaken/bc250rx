@@ -75,9 +75,14 @@ add_compile_definitions(BC250_DEV_LOG=${BC250_DEV_LOG_VALUE})
 
 pico_sdk_init()
 
+# Set by the release workflow to the version it is about to tag; empty otherwise,
+# and the version then comes from `git describe`.
+set(BC250_RELEASE_VERSION "" CACHE STRING "Version to report instead of git describe")
+
 # The version is re-evaluated on every build, not just at configure time.
 add_custom_target(bc250_version ALL
     COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_LIST_DIR}
+        "-DRELEASE_VERSION=${BC250_RELEASE_VERSION}"
         -DTEMPLATE=${CMAKE_CURRENT_LIST_DIR}/src/version.hpp.in
         -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/generated/bc250/version.hpp
         -P ${CMAKE_CURRENT_LIST_DIR}/cmake/firmware_version.cmake

@@ -1,78 +1,208 @@
 name: Release
 
-# Pushing a vMAJOR.MINOR.PATCH tag (or -rc.N) builds and checks the release,
-# then waits for the owner's approval of the `release` environment before it
-# publishes. See the Releases section of CONTRIBUTING.md.
+# Every push to main that holds a feature, a fix or a breaking change proposes
+# the next version: the workflow works the number out from the commit types,
+# builds and tests that commit, and shows the commits and the hardware checks
+# in the run summary. It then waits for the owner to approve the `release`
+# environment; after approval it checks the version again and that it ships
+# the very file the owner tested, then creates the release. Once a newer
+# automatic proposal has passed CI it retires older automatic ones still
+# waiting; a manually requested candidate is left alone. Versions are counted from the
+# published releases, not from tags. See the Releases section of CONTRIBUTING.md.
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release candidate or forced version (vX.Y.Z or vX.Y.Z-rc.N); empty uses the proposed one
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
-concurrency:
-  group: release
-  cancel-in-progress: false
+# bash with pipefail: a failed command inside a pipe (a missing file in
+# `sha256sum | cut`) fails the step instead of producing an empty digest.
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  verify:
+  propose:
+    # Releases are only ever made from main, including manual ones.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - name: Check the tag
+      - name: List the published releases
         env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
+            --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/released.txt"
+
+      - name: Work out the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
           # Unset until the owner has validated the receiver on hardware; while
-          # unset, tags of major version 1 and above are refused.
+          # unset, versions of major 1 and above are refused.
           V1_VALIDATED: ${{ vars.V1_VALIDATED }}
-        run: python3 -I tools/release.py check --tag "$GITHUB_REF_NAME"
+        run: |
+          tag="$INPUT_VERSION"
+          if [ -z "$tag" ]; then
+            tag=$(python3 -I tools/release.py next --ref "$GITHUB_SHA" --released "$RUNNER_TEMP/released.txt")
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -z "$tag" ]; then
+            echo "Nothing to release: no feature, fix or breaking change since the last release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 -I tools/release.py check --tag "$tag" --ref "$GITHUB_SHA" --branch origin/main \
+            --released "$RUNNER_TEMP/released.txt"
+          python3 -I tools/release.py summary --tag "$tag" --ref "$GITHUB_SHA" \
+            --released "$RUNNER_TEMP/released.txt" >> "$GITHUB_STEP_SUMMARY"
 
   ci:
-    needs: verify
+    needs: propose
+    if: needs.propose.outputs.tag != ''
     uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.propose.outputs.tag }}
 
-  publish:
-    needs: [verify, ci]
+  candidate:
+    # Runs only after this proposal's own build and tests passed.
+    needs: [propose, ci]
     runs-on: ubuntu-24.04
-    # The environment requires the owner's approval before this job starts.
-    environment: release
     permissions:
-      contents: write
+      contents: read
+      actions: write
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    env:
+      TAG: ${{ needs.propose.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bc250rx-release
           path: dist
 
+      - name: Name the build to test
+        id: digest
+        run: |
+          file="bc250rx-$TAG-release.uf2"
+          sha=$(sha256sum "dist/$file" | cut -d' ' -f1)
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Build to test"
+            echo
+            echo "Artifact \`bc250rx-release\`, file \`$file\`"
+            echo
+            echo "SHA-256 \`$sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retire older automatic proposals
+        # A failed replacement never gets here, so it cannot displace a tested
+        # candidate. Manual (workflow_dispatch) runs and newer runs are kept.
+        if: github.event_name == 'push'
+        # Housekeeping: a failure here must not hold up this candidate.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Runs paused for approval have the status "waiting"; one that was
+          # approved is already running.
+          gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --event push --status waiting \
+            --json databaseId,number --jq ".[] | select(.number < $GITHUB_RUN_NUMBER) | .databaseId" |
+            while read -r id; do gh run cancel -R "$GITHUB_REPOSITORY" "$id"; done
+
+  publish:
+    needs: [propose, ci, candidate]
+    runs-on: ubuntu-24.04
+    # The environment requires the owner's approval before this job starts.
+    environment: release
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.propose.outputs.tag }}
+      APPROVED_SHA256: ${{ needs.candidate.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Check this is still the newest commit
+        run: |
+          git fetch --quiet origin main
+          if [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]; then
+            echo "main has moved on since this proposal; approve the newer run instead." >&2
+            exit 1
+          fi
+
+      - name: Check the version is still free and in order
+        # Approval can come long after the proposal: another release may have
+        # been published from the same commit in between.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V1_VALIDATED: ${{ vars.V1_VALIDATED }}
+        run: |
+          git fetch --quiet --force --tags origin
+          gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
+            --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/released.txt"
+          python3 -I tools/release.py check --tag "$TAG" --ref "$GITHUB_SHA" --branch origin/main \
+            --released "$RUNNER_TEMP/released.txt"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bc250rx-release
+          path: dist
+
+      - name: Check it is the file that was tested
+        run: |
+          sha=$(sha256sum "dist/bc250rx-$TAG-release.uf2" | cut -d' ' -f1)
+          if [ "$sha" != "$APPROVED_SHA256" ]; then
+            echo "the release file differs from the approved candidate ($sha != $APPROVED_SHA256)" >&2
+            exit 1
+          fi
+
       - name: Name the release files
         run: |
-          mv dist/*.uf2 "dist/bc250rx-$GITHUB_REF_NAME.uf2"
+          mv "dist/bc250rx-$TAG-release.uf2" "dist/bc250rx-$TAG.uf2"
           cd dist
-          sha256sum "bc250rx-$GITHUB_REF_NAME.uf2" > "bc250rx-$GITHUB_REF_NAME.uf2.sha256"
+          sha256sum "bc250rx-$TAG.uf2" > "bc250rx-$TAG.uf2.sha256"
 
       - name: Write the release notes
         run: |
-          sha=$(cut -d' ' -f1 "dist/bc250rx-$GITHUB_REF_NAME.uf2.sha256")
-          python3 -I tools/release.py notes --tag "$GITHUB_REF_NAME" --sha256 "$sha" > notes.md
+          sha=$(cut -d' ' -f1 "dist/bc250rx-$TAG.uf2.sha256")
+          python3 -I tools/release.py notes --tag "$TAG" --ref "$GITHUB_SHA" --sha256 "$sha" \
+            --released "$RUNNER_TEMP/released.txt" > notes.md
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           flags=()
-          case "$GITHUB_REF_NAME" in
+          case "$TAG" in
             *-rc.*) flags+=(--prerelease) ;;
           esac
-          gh release create "$GITHUB_REF_NAME" \
-            "dist/bc250rx-$GITHUB_REF_NAME.uf2" \
-            "dist/bc250rx-$GITHUB_REF_NAME.uf2.sha256" \
-            --verify-tag \
-            --title "bc250rx $GITHUB_REF_NAME" \
+          # A draft first, with every file attached, then published: with
+          # immutable releases switched on, a published release can no longer
+          # be changed.
+          gh release create "$TAG" \
+            "dist/bc250rx-$TAG.uf2" \
+            "dist/bc250rx-$TAG.uf2.sha256" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "bc250rx $TAG" \
             --notes-file notes.md \
             "${flags[@]}"
+          gh release edit "$TAG" --draft=false

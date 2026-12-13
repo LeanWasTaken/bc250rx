@@ -1,0 +1,8 @@
+# Proposes updates for the commit-pinned GitHub Actions. The Pico SDK,
+# Bluepad32 and the toolchain stay pinned by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

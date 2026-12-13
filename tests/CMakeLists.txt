@@ -86,6 +86,20 @@ target_include_directories(side_protocol_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} 
 target_compile_options(side_protocol_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME side_protocol COMMAND side_protocol_test)
 
+# Frozen bytes of what released firmware stores and what released tools send;
+# a failure means an update would break existing data or tools.
+add_executable(compat_test
+    compat_test.cpp
+    ../src/core/pairing_slots.cpp
+    ../src/core/identity_record.cpp
+    ../src/sony/ds5_features.cpp
+    ../src/core/idle_config.cpp
+    ../src/core/side_protocol.cpp
+)
+target_include_directories(compat_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(compat_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME compat COMMAND compat_test)
+
 add_executable(battery_test
     battery_test.cpp
     ../src/core/battery.cpp
@@ -197,6 +211,16 @@ endforeach()
 add_test(NAME idle_minutes_rejects_empty
     COMMAND ${CMAKE_COMMAND} -DNAME=BC250_IDLE_DS_MIN "-DVALUE=" -P ${CMAKE_CURRENT_LIST_DIR}/idle_minutes_check.cmake)
 set_tests_properties(idle_minutes_rejects_empty PROPERTIES PASS_REGULAR_EXPRESSION "must be 0 or 2")
+
+# A release build is given its version by the workflow, because the tag does
+# not exist yet when the firmware is built; it replaces `git describe`.
+add_test(NAME firmware_version_release_override
+    COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_CURRENT_LIST_DIR}/.. -DOUT=${CMAKE_CURRENT_BINARY_DIR}/version_override.hpp
+            -DRELEASE_VERSION=v9.9.9 -DEXPECT=v9.9.9 -P ${CMAKE_CURRENT_LIST_DIR}/firmware_version_check.cmake)
+add_test(NAME firmware_version_override_is_cut_to_32_bytes
+    COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_CURRENT_LIST_DIR}/.. -DOUT=${CMAKE_CURRENT_BINARY_DIR}/version_long.hpp
+            -DRELEASE_VERSION=v1.2.3-rc.4-0123456789abcdefghijklmnop -DEXPECT=v1.2.3-rc.4-0123456789abcdefghij
+            -P ${CMAKE_CURRENT_LIST_DIR}/firmware_version_check.cmake)
 
 add_test(NAME idle_defaults
     COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_CURRENT_LIST_DIR}/.. -P ${CMAKE_CURRENT_LIST_DIR}/idle_defaults_check.cmake)

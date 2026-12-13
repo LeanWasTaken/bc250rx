@@ -173,6 +173,162 @@ class Notes(unittest.TestCase):
         self.assertNotIn("release candidate", self.notes("v0.2.0"))
 
 
+def c(subject, body=""):
+    return ("a" * 40, subject, body)
+
+
+class NextVersion(unittest.TestCase):
+    def nxt(self, base, commits):
+        result = release.next_version(None if base is None else V(base), commits)
+        return None if result is None else str(result)
+
+    def test_the_first_release_is_0_1_0_whatever_the_commits(self):
+        self.assertEqual(self.nxt(None, [c("docs: readme")]), "v0.1.0")
+        self.assertEqual(self.nxt(None, [c("feat: a"), c("fix: b")]), "v0.1.0")
+
+    def test_nothing_releasable_proposes_nothing(self):
+        self.assertIsNone(self.nxt("v0.1.0", []))
+        self.assertIsNone(self.nxt("v0.1.0", [c("docs: x"), c("chore: y"), c("ci: z"), c("test: t"),
+                                              c("build: b"), c("refactor: r"), c("style stuff")]))
+
+    def test_a_fix_bumps_the_patch(self):
+        self.assertEqual(self.nxt("v0.3.1", [c("fix(bt): x"), c("docs: y")]), "v0.3.2")
+        self.assertEqual(self.nxt("v0.3.1", [c("perf: x")]), "v0.3.2")
+        self.assertEqual(self.nxt("v0.3.1", [c("revert: x")]), "v0.3.2")
+
+    def test_a_feature_bumps_the_minor_and_resets_the_patch(self):
+        self.assertEqual(self.nxt("v0.3.1", [c("fix: a"), c("feat(idle): b")]), "v0.4.0")
+
+    def test_a_breaking_change_bumps_the_minor_on_0x(self):
+        self.assertEqual(self.nxt("v0.3.1", [c("fix!: a")]), "v0.4.0")
+        self.assertEqual(self.nxt("v0.3.1", [c("docs: a", "BREAKING CHANGE: layout")]), "v0.4.0")
+
+    def test_from_1x_a_breaking_change_bumps_the_major(self):
+        self.assertEqual(self.nxt("v1.2.3", [c("feat!: a")]), "v2.0.0")
+        self.assertEqual(self.nxt("v1.2.3", [c("feat: a")]), "v1.3.0")
+        self.assertEqual(self.nxt("v1.2.3", [c("fix: a")]), "v1.2.4")
+
+    def test_a_proposal_always_passes_its_own_check(self):
+        for base, commits in (("v0.3.1", [c("feat!: a")]), ("v0.3.1", [c("fix: a")]), ("v1.2.3", [c("feat!: a")])):
+            tag = self.nxt(base, commits)
+            release.verify_tag(tag, [base], any(release.is_breaking(f"{s}\n\n{b}") for _, s, b in commits), "true")
+
+
+class HardwareChecks(unittest.TestCase):
+    def test_firmware_changes_always_get_the_baseline_checks(self):
+        checks = release.hardware_checks([c("fix: a")])
+        text = "\n".join(checks)
+        self.assertIn("previous release", text)
+        self.assertIn("pairings and settings", text)
+
+    def test_scopes_add_their_own_checks_once(self):
+        checks = release.hardware_checks([c("fix(bt): a"), c("feat(bt): b"), c("fix(usb): c"), c("feat(idle): d")])
+        text = "\n".join(checks)
+        self.assertEqual(text.count("Bluetooth:"), 1)
+        self.assertIn("USB:", text)
+        self.assertIn("Idle shutoff:", text)
+        self.assertNotIn("Power button:", text)
+
+    def test_unknown_scopes_only_get_the_baseline(self):
+        self.assertEqual(release.hardware_checks([c("fix(weird): a")]), release.hardware_checks([c("fix: a")]))
+
+    def test_every_commit_type_that_can_change_the_firmware_gets_the_baseline(self):
+        for kind in ("feat", "fix", "perf", "refactor", "revert", "build"):
+            checks = release.hardware_checks([c(f"{kind}: a")])
+            self.assertEqual(len(checks), 2, kind)
+            self.assertNotIn("No hardware check", checks[0], kind)
+
+    def test_changes_that_cannot_affect_the_firmware_need_no_hardware_check(self):
+        checks = release.hardware_checks([c("docs: a"), c("ci: b"), c("test: c"), c("chore: d")])
+        self.assertEqual(len(checks), 1)
+        self.assertIn("No hardware check", checks[0])
+
+
+class HardwareChecksFromPaths(unittest.TestCase):
+    def test_a_mislabelled_firmware_change_still_gets_its_checks(self):
+        text = "\n".join(release.hardware_checks([c("docs: tidy")], paths=["src/bt/platform.cpp"]))
+        self.assertIn("pairings and settings", text)
+        self.assertIn("Bluetooth:", text)
+
+    def test_paths_that_cannot_change_the_firmware_need_no_check(self):
+        paths = ["README.md", "docs/side-channel.md", ".github/workflows/ci.yml", "tests/compat_test.cpp",
+                 "tools/release.py", "CONTRIBUTING.md", "LICENSE"]
+        checks = release.hardware_checks([c("docs: a")], paths=paths)
+        self.assertEqual(len(checks), 1)
+        self.assertIn("No hardware check", checks[0])
+
+    def test_an_unknown_path_is_treated_as_firmware(self):
+        for path in ("pico_sdk_import.cmake", "CMakeLists.txt", "cmake/x.cmake", "something-new"):
+            checks = release.hardware_checks([c("docs: a")], paths=[path])
+            self.assertEqual(len(checks), 2, path)
+
+    def test_paths_select_the_area_checks(self):
+        cases = {
+            "src/usb/identity.cpp": "USB:",
+            "src/core/idle_store.cpp": "Idle shutoff:",
+            "src/core/pairing_slots.cpp": "Receiver:",
+            "src/core/identity_record.cpp": "Receiver:",
+            "src/core/power_policy.cpp": "Power button:",
+        }
+        for path, label in cases.items():
+            text = "\n".join(release.hardware_checks([c("chore: a")], paths=[path]))
+            self.assertIn(label, text, path)
+
+    def test_the_first_release_has_no_previous_release_to_upgrade_from(self):
+        text = "\n".join(release.hardware_checks([c("feat: a")], paths=["src/main.cpp"], first_release=True))
+        self.assertIn("first release", text)
+        self.assertNotIn("previous release", text)
+        self.assertIn("power cycle", text)
+
+    def test_the_summary_uses_the_first_release_checks(self):
+        text = release.build_summary("v0.1.0", None, [c("feat: a")], ["src/main.cpp"])
+        self.assertNotIn("previous release", text.replace("Previous release", ""))
+
+
+class ReauditFixes(unittest.TestCase):
+    def test_version_names_are_limited_to_the_32_bytes_the_firmware_reports(self):
+        ok = "v0.0.1" + "0" * 26
+        self.assertEqual(len(ok), 32)
+        V(ok)
+        with self.assertRaisesRegex(release.ReleaseError, "32"):
+            V(ok + "0")
+
+    def test_an_rc_proposal_is_refused_once_its_final_release_exists(self):
+        release.verify_tag("v0.1.0-rc.1", [], False, "false")
+        with self.assertRaisesRegex(release.ReleaseError, "not higher"):
+            release.verify_tag("v0.1.0-rc.1", ["v0.1.0"], False, "false")
+
+    def test_config_headers_and_patches_map_to_their_area(self):
+        cases = {
+            "src/tusb_config.h": "USB:",
+            "src/btstack_config.h": "Bluetooth:",
+            "patches/btstack-fix.patch": "Bluetooth:",
+            "src/usb/identity_switch.cpp": "Receiver:",
+        }
+        for path, label in cases.items():
+            text = "\n".join(release.hardware_checks([c("chore: unscoped")], paths=[path]))
+            self.assertIn(label, text, path)
+
+    def test_the_summary_names_the_release_artifact_not_the_dev_build(self):
+        text = release.build_summary("v0.2.0", "v0.1.0", [c("fix: a")], ["src/main.cpp"])
+        self.assertIn("bc250rx-release", text)
+        self.assertIn("bc250rx-v0.2.0-release.uf2", text)
+
+
+class Summary(unittest.TestCase):
+    def test_lists_the_version_the_commits_and_the_checks(self):
+        text = release.build_summary("v0.2.0", "v0.1.0", [c("feat(idle): add shutoff"), c("docs: x")])
+        self.assertIn("v0.2.0", text)
+        self.assertIn("v0.1.0", text)
+        self.assertIn("feat(idle): add shutoff", text)
+        self.assertIn("Idle shutoff:", text)
+        self.assertIn("Approve", text)
+
+    def test_first_release_has_no_previous_version(self):
+        text = release.build_summary("v0.1.0", None, [c("feat: a")])
+        self.assertIn("first release", text)
+
+
 def git(repo, *args):
     env = {
         "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -241,6 +397,93 @@ class RepoIntegration(unittest.TestCase):
         git(self.repo, "tag", "v0.2.0")
         release.check(self.repo, "v0.2.0", "main", "false")
 
+    def test_next_proposes_from_the_last_final_release(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.assertIsNone(release.propose(self.repo, "HEAD"))
+        self.commit("docs: only docs")
+        self.assertIsNone(release.propose(self.repo, "HEAD"))
+        self.commit("fix: a fix")
+        self.assertEqual(release.propose(self.repo, "HEAD")[0], "v0.1.1")
+        self.commit("feat: a feature")
+        tag, base, commits = release.propose(self.repo, "HEAD")
+        self.assertEqual((tag, base, len(commits)), ("v0.2.0", "v0.1.0", 4 - 1))
+
+    def test_a_release_candidate_does_not_count_as_the_base(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("feat: two")
+        git(self.repo, "tag", "v0.2.0-rc.1")
+        self.assertEqual(release.propose(self.repo, "HEAD")[0], "v0.2.0")
+
+    def test_the_first_release_is_proposed_without_any_tag(self):
+        self.commit("docs: start")
+        tag, base, commits = release.propose(self.repo, "HEAD")
+        self.assertEqual((tag, base, len(commits)), ("v0.1.0", None, 1))
+
+    def test_check_refuses_a_ref_for_a_tag_that_already_exists(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("feat: two")
+        with self.assertRaisesRegex(release.ReleaseError, "already exists"):
+            release.check(self.repo, "v0.1.0", "main", "false", ref="HEAD")
+
+    def test_check_accepts_a_ref_for_a_tag_that_does_not_exist_yet(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("feat!: break")
+        release.check(self.repo, "v0.2.0", "main", "false", ref="HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "breaking"):
+            release.check(self.repo, "v0.1.1", "main", "false", ref="HEAD")
+    def released_file(self, *tags):
+        path = os.path.join(self.repo, ".released")
+        with open(path, "w") as f:
+            f.write("".join(t + "\n" for t in tags))
+        return path
+
+    def test_the_baseline_is_the_last_published_release_not_any_tag(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("fix: two")
+        git(self.repo, "tag", "v1.0.0")  # a stray tag that was never released
+        self.commit("fix: three")
+        tag, base, commits = release.propose(self.repo, "HEAD", released=["v0.1.0"])
+        self.assertEqual((tag, base, len(commits)), ("v0.1.1", "v0.1.0", 2))
+        release.check(self.repo, "v0.1.1", "main", "false", ref="HEAD", released=["v0.1.0"])
+
+    def test_an_unreleased_tag_with_the_proposed_name_is_still_a_conflict(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("fix: two")
+        git(self.repo, "tag", "v0.1.1")  # left over, never released
+        self.commit("fix: three")
+        tag = release.propose(self.repo, "HEAD", released=["v0.1.0"])[0]
+        self.assertEqual(tag, "v0.1.1")
+        with self.assertRaisesRegex(release.ReleaseError, "already exists"):
+            release.check(self.repo, tag, "main", "false", ref="HEAD", released=["v0.1.0"])
+
+    def test_changed_paths_since_the_last_release(self):
+        with open(os.path.join(self.repo, "a.txt"), "w") as f:
+            f.write("a")
+        git(self.repo, "add", "a.txt")
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        os.makedirs(os.path.join(self.repo, "src", "bt"))
+        with open(os.path.join(self.repo, "src", "bt", "x.cpp"), "w") as f:
+            f.write("x")
+        git(self.repo, "add", "src/bt/x.cpp")
+        self.commit("docs: mislabelled")
+        self.assertEqual(release.changed_paths(self.repo, "v0.1.0", "HEAD"), ["src/bt/x.cpp"])
+        self.assertEqual(release.changed_paths(self.repo, None, "HEAD"), ["a.txt", "src/bt/x.cpp"])
+    def test_a_stale_approval_fails_the_recheck_for_the_same_commit(self):
+        self.commit("feat: one")
+        released = []
+        release.check(self.repo, "v0.1.0-rc.1", "main", "false", ref="HEAD", released=released)
+        release.check(self.repo, "v0.1.0", "main", "false", ref="HEAD", released=released)
+        git(self.repo, "tag", "v0.1.0")  # the final shipped first
+        with self.assertRaises(release.ReleaseError):
+            release.check(self.repo, "v0.1.0-rc.1", "main", "false", ref="HEAD", released=["v0.1.0"])
+
 
 class Cli(unittest.TestCase):
     def run_cli(self, *args, env=None):
@@ -264,6 +507,31 @@ class Cli(unittest.TestCase):
         self.assertIn("feat: hello", result.stdout)
         self.assertIn("cd" * 32, result.stdout)
 
+    def test_next_prints_the_proposed_tag_or_nothing(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "feat: hello")
+            git(repo, "tag", "v0.1.0")
+            quiet = self.run_cli("next", "--repo", repo)
+            git(repo, "commit", "-q", "--allow-empty", "-m", "fix: more")
+            result = self.run_cli("next", "--repo", repo)
+            summary = self.run_cli("summary", "--repo", repo, "--tag", "v0.1.1", "--ref", "HEAD")
+        self.assertEqual((quiet.returncode, quiet.stdout), (0, ""))
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "v0.1.1"))
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertIn("fix: more", summary.stdout)
+    def test_released_file_sets_the_baseline(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "feat: hello")
+            git(repo, "tag", "v0.1.0")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "fix: more")
+            git(repo, "tag", "v5.0.0")
+            released = os.path.join(repo, "released.txt")
+            with open(released, "w") as f:
+                f.write("v0.1.0\n")
+            result = self.run_cli("next", "--repo", repo, "--released", released)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "v0.1.1"), result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

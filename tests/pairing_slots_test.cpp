@@ -264,3 +264,95 @@ TEST(reconnect_hold_replaces_the_oldest_when_full) {
     CHECK(hold.held(addr(1), 100));
     CHECK(hold.held(addr(99), 100));
 }
+
+TEST(reconnect_hold_takes_a_per_entry_duration) {
+    ReconnectHold hold;
+    hold.hold(addr(1), 1000, 20000);
+    CHECK(hold.held(addr(1), 1000 + 20000 - 1));
+    CHECK(!hold.held(addr(1), 1000 + 20000));
+    hold.hold(addr(2), 1000);  // the default stays the takeover hold
+    CHECK(hold.held(addr(2), 1000 + ReconnectHold::kHoldMs - 1));
+    CHECK(!hold.held(addr(2), 1000 + ReconnectHold::kHoldMs));
+}
+
+TEST(reconnect_hold_keeps_the_longer_remaining_time) {
+    ReconnectHold hold;
+    hold.hold(addr(1), 0, 60000);
+    hold.hold(addr(1), 10000, 20000);  // 50 s left beats a fresh 20 s
+    CHECK(hold.held(addr(1), 59999));
+    CHECK(!hold.held(addr(1), 60000));
+    ReconnectHold other;
+    other.hold(addr(1), 0, 20000);
+    other.hold(addr(1), 10000, 60000);  // the fresh 60 s is longer
+    CHECK(other.held(addr(1), 69999));
+    CHECK(!other.held(addr(1), 70000));
+}
+
+TEST(reconnect_hold_replaces_an_expired_entry_with_a_shorter_one) {
+    ReconnectHold hold;
+    hold.hold(addr(1), 0, 60000);
+    hold.hold(addr(1), 100000, 20000);  // the old hold ended long ago
+    CHECK(hold.held(addr(1), 100000 + 19999));
+    CHECK(!hold.held(addr(1), 100000 + 20000));
+}
+
+TEST(reconnect_hold_prune_stops_an_old_entry_aliasing_after_the_counter_wraps) {
+    ReconnectHold hold;
+    hold.hold(addr(1), 5000, 20000);
+    CHECK(!hold.held(addr(1), 30000));
+    // 2^32 ms later the counter shows 5000 again: an entry that was never
+    // pruned would read as held once more.
+    hold.prune(30000);
+    CHECK(!hold.held(addr(1), 5000));
+    hold.hold(addr(2), 5000, 20000);
+    hold.prune(10000);  // still active: kept
+    CHECK(hold.held(addr(2), 10000));
+}
+
+TEST(reconnect_hold_prune_frees_a_slot_for_a_new_address) {
+    ReconnectHold hold;
+    for (uint8_t i = 0; i < ReconnectHold::kCapacity; ++i) {
+        hold.hold(addr(i), 0, 1000 * (i + 1));
+    }
+    hold.prune(2500);  // addr 0 and 1 have ended
+    hold.hold(addr(50), 2500, 20000);
+    CHECK(hold.held(addr(50), 2500));
+    CHECK(hold.held(addr(2), 2500));
+    CHECK(hold.held(addr(3), 2500));
+}
+
+TEST(reconnect_hold_full_table_evicts_expired_first_then_least_remaining) {
+    ReconnectHold hold;
+    hold.hold(addr(0), 0, 5000);
+    hold.hold(addr(1), 0, 60000);
+    hold.hold(addr(2), 0, 30000);
+    hold.hold(addr(3), 0, 60000);
+    hold.hold(addr(9), 10000, 40000);  // addr 0 expired at 5000: evicted first
+    CHECK(!hold.held(addr(0), 10000));
+    CHECK(hold.held(addr(1), 10000));
+    CHECK(hold.held(addr(2), 10000));
+    CHECK(hold.held(addr(3), 10000));
+    hold.hold(addr(8), 10000, 20000);  // none expired: addr 2 has the least left
+    CHECK(!hold.held(addr(2), 10000));
+    CHECK(hold.held(addr(1), 10000));
+    CHECK(hold.held(addr(3), 10000));
+    CHECK(hold.held(addr(9), 10000));
+    CHECK(hold.held(addr(8), 10000));
+}
+
+TEST(reconnect_hold_full_table_ties_evict_the_lowest_index) {
+    ReconnectHold hold;
+    for (uint8_t i = 0; i < ReconnectHold::kCapacity; ++i) {
+        hold.hold(addr(i), 0, 60000);
+    }
+    hold.hold(addr(9), 1000, 60000);
+    CHECK(!hold.held(addr(0), 1000));
+    CHECK(hold.held(addr(1), 1000));
+    CHECK(hold.held(addr(9), 1000));
+}
+
+TEST(idle_hold_and_return_window_constants) {
+    CHECK_EQ(kIdleHoldMs, uint32_t{20000});
+    CHECK_EQ(kReturnWindowMs, uint32_t{60000});
+    CHECK_EQ(ReconnectHold::kHoldMs, uint32_t{60000});
+}

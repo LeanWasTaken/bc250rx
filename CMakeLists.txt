@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.21)
 
+# Idle shutoff defaults in minutes (0 = off). Validated first so a bad value
+# fails before the submodule and patch steps.
+set(BC250_IDLE_XBOX_MIN 0 CACHE STRING "Xbox idle shutoff in minutes (0 = leave it to the controller, else 2..720)")
+set(BC250_IDLE_DS_MIN 15 CACHE STRING "DualSense idle shutoff in minutes (0 = off, else 2..720)")
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/idle_minutes.cmake)
+bc250_check_idle_minutes(BC250_IDLE_XBOX_MIN "${BC250_IDLE_XBOX_MIN}")
+bc250_check_idle_minutes(BC250_IDLE_DS_MIN "${BC250_IDLE_DS_MIN}")
+
 # Pinned SDK; the environment's PICO_SDK_PATH is deliberately ignored.
 set(PICO_SDK_PATH ${CMAKE_CURRENT_LIST_DIR}/third_party/pico-sdk)
 if(NOT DEFINED PICO_BOARD)
@@ -90,6 +98,10 @@ add_executable(bc250_receiver
     src/core/battery.cpp
     src/core/battery_poll.cpp
     src/core/identity_record.cpp
+    src/core/idle_activity.cpp
+    src/core/idle_config.cpp
+    src/core/idle_store.cpp
+    src/core/idle_policy.cpp
     src/core/info_reader_guard.cpp
     src/core/pairing_slots.cpp
     src/core/pairing_window.cpp

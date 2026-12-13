@@ -180,3 +180,154 @@ TEST(bootsel_request_without_exact_magic_is_rejected) {
     CHECK_EQ(handle_request(bytes({0xbc, 0x01, 0x03, 0}), "fw", get), bytes({0xbc, 0x01, 0xff, 1, 0x03}));
     CHECK(!is_bootsel_request(bytes({0xbc, 0x01, 0x02, 0})));
 }
+
+// ---- idle shutoff ---------------------------------------------------------
+
+namespace {
+
+std::vector<uint8_t> set_idle_request(uint16_t xbox, uint16_t ds) {
+    return {0xbc,
+            0x01,
+            kSetIdleRequest,
+            6,
+            'I',
+            'D',
+            static_cast<uint8_t>(xbox),
+            static_cast<uint8_t>(xbox >> 8),
+            static_cast<uint8_t>(ds),
+            static_cast<uint8_t>(ds >> 8)};
+}
+
+StatusView four_slot_status() {
+    static const Slot slots[4] = {{addr(1), Family::xbox_series, 1},
+                                  {addr(2), Family::dualsense, 2},
+                                  {addr(3), Family::xbox_series, 3},
+                                  {addr(4), Family::dualsense, 4}};
+    StatusView v{1, 1, 50, 3, addr(9), slots};
+    return v;
+}
+
+std::optional<IdleStatus> accept_all(const IdleRequest& r) {
+    return IdleStatus{r.xbox_min == 0xffff ? uint16_t{7} : r.xbox_min,
+                      r.ds_min == 0xffff ? uint16_t{15} : r.ds_min, 0x03, 4};
+}
+
+std::optional<IdleStatus> reject_all(const IdleRequest&) { return std::nullopt; }
+
+}  // namespace
+
+TEST(status_without_idle_is_unchanged) {
+    const auto out = encode_status(four_slot_status());
+    CHECK_EQ(out.size(), size_t{50});
+}
+
+TEST(status_with_idle_appends_six_bytes_at_offset_18_plus_7n) {
+    StatusView v = four_slot_status();
+    v.idle = IdleStatus{0x0102, 0x0304, 0x05, 0x06};
+    const auto out = encode_status(v);
+    CHECK_EQ(out.size(), size_t{56});
+    CHECK_EQ(out[3], uint8_t{52});
+    const size_t at = kHeaderLen + 18 + 7 * 4;
+    CHECK(out.size() == at + 6);
+    CHECK_EQ(out[at + 0], uint8_t{0x02});
+    CHECK_EQ(out[at + 1], uint8_t{0x01});
+    CHECK_EQ(out[at + 2], uint8_t{0x04});
+    CHECK_EQ(out[at + 3], uint8_t{0x03});
+    CHECK_EQ(out[at + 4], uint8_t{0x05});
+    CHECK_EQ(out[at + 5], uint8_t{0x06});
+    CHECK(out.size() <= kMaxFrame);
+}
+
+TEST(hello_advertises_the_idle_capability_only_with_a_handler) {
+    const auto none = bytes({0xbc, 0x01, kHelloRequest, 0});
+    const auto plain = handle_request(none, "v", [] { return four_slot_status(); });
+    CHECK_EQ(plain[5 + 0], uint8_t{0x0f});
+    const auto with = handle_request(none, "v", [] { return four_slot_status(); }, accept_all);
+    CHECK_EQ(with[5 + 0], uint8_t{0x1f});
+    CHECK_EQ(kCapIdle, uint32_t{1u << 4});
+}
+
+TEST(set_idle_without_a_handler_is_an_error) {
+    const auto req = set_idle_request(5, 20);
+    const auto out = handle_request(req, "v", [] { return four_slot_status(); });
+    CHECK_EQ(out, encode_error(kSetIdleRequest));
+}
+
+TEST(set_idle_decodes_the_high_bytes_of_both_minutes) {
+    const auto out =
+        handle_request(set_idle_request(720, 300), "v", [] { return four_slot_status(); }, accept_all);
+    const auto f = parse_frame(out);
+    CHECK(f.has_value());
+    CHECK_EQ(f->payload[0], uint8_t{0xd0});  // 720 = 0x02d0
+    CHECK_EQ(f->payload[1], uint8_t{0x02});
+    CHECK_EQ(f->payload[2], uint8_t{0x2c});  // 300 = 0x012c
+    CHECK_EQ(f->payload[3], uint8_t{0x01});
+}
+
+TEST(set_idle_reply_carries_the_resulting_settings) {
+    const auto out =
+        handle_request(set_idle_request(5, 20), "v", [] { return four_slot_status(); }, accept_all);
+    const auto f = parse_frame(out);
+    CHECK(f.has_value());
+    CHECK_EQ(f->type, kSetIdleReply);
+    CHECK_EQ(f->payload.size(), size_t{6});
+    CHECK_EQ(f->payload[0], uint8_t{5});
+    CHECK_EQ(f->payload[2], uint8_t{20});
+    CHECK_EQ(f->payload[4], uint8_t{0x03});
+    CHECK_EQ(f->payload[5], uint8_t{4});
+}
+
+TEST(set_idle_query_with_ffff_reaches_the_handler_unchanged) {
+    const auto out = handle_request(set_idle_request(0xffff, 0xffff), "v",
+                                    [] { return four_slot_status(); }, accept_all);
+    const auto f = parse_frame(out);
+    CHECK(f.has_value());
+    CHECK_EQ(f->type, kSetIdleReply);
+    CHECK_EQ(f->payload[0], uint8_t{7});
+    CHECK_EQ(f->payload[2], uint8_t{15});
+}
+
+TEST(set_idle_with_a_wrong_length_is_an_error) {
+    auto req = set_idle_request(5, 20);
+    req.push_back(0);
+    req[3] = 7;
+    const auto st = [] { return four_slot_status(); };
+    CHECK_EQ(handle_request(req, "v", st, accept_all), encode_error(kSetIdleRequest));
+    const auto shorter = bytes({0xbc, 0x01, kSetIdleRequest, 5, 'I', 'D', 1, 0, 2});
+    CHECK_EQ(handle_request(shorter, "v", st, accept_all), encode_error(kSetIdleRequest));
+    const auto empty = bytes({0xbc, 0x01, kSetIdleRequest, 0});
+    CHECK_EQ(handle_request(empty, "v", st, accept_all), encode_error(kSetIdleRequest));
+}
+
+TEST(set_idle_with_a_wrong_tag_is_an_error_and_never_reaches_the_handler) {
+    auto req = set_idle_request(5, 20);
+    const auto st = [] { return four_slot_status(); };
+    req[4] = 'X';
+    CHECK_EQ(handle_request(req, "v", st, accept_all), encode_error(kSetIdleRequest));
+    req = set_idle_request(5, 20);
+    req[5] = 'd';
+    CHECK_EQ(handle_request(req, "v", st, accept_all), encode_error(kSetIdleRequest));
+    // The old untagged 4-byte form is not accepted either.
+    const auto untagged = bytes({0xbc, 0x01, kSetIdleRequest, 4, 5, 0, 20, 0});
+    CHECK_EQ(handle_request(untagged, "v", st, accept_all), encode_error(kSetIdleRequest));
+}
+
+TEST(set_idle_rejected_by_the_handler_is_an_error) {
+    const auto out =
+        handle_request(set_idle_request(1, 20), "v", [] { return four_slot_status(); }, reject_all);
+    CHECK_EQ(out, encode_error(kSetIdleRequest));
+}
+
+TEST(make_idle_status_packs_the_support_and_session_flags) {
+    const IdleConfig cfg{5, 15};
+    const IdleStatus both = make_idle_status(cfg, Supported{true, true}, false, false, 0);
+    CHECK_EQ(both.flags, uint8_t{0x03});
+    CHECK_EQ(both.xbox_min, uint16_t{5});
+    CHECK_EQ(both.ds_min, uint16_t{15});
+    CHECK_EQ(make_idle_status(cfg, Supported{true, false}, false, false, 0).flags, uint8_t{0x01});
+    CHECK_EQ(make_idle_status(cfg, Supported{false, true}, false, false, 0).flags, uint8_t{0x02});
+    CHECK_EQ(make_idle_status(cfg, Supported{false, false}, true, false, 0).flags, uint8_t{0x04});
+    CHECK_EQ(make_idle_status(cfg, Supported{false, false}, false, true, 0).flags, uint8_t{0x08});
+    CHECK_EQ(make_idle_status(cfg, Supported{true, true}, true, true, 9).flags, uint8_t{0x0f});
+    CHECK_EQ(make_idle_status(cfg, Supported{true, true}, true, true, 9).idle_drops, uint8_t{9});
+}

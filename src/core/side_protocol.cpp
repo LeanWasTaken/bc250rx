@@ -16,6 +16,15 @@ std::vector<uint8_t> start(uint8_t type, size_t payload_len) {
     return out;
 }
 
+void append_idle(std::vector<uint8_t>& out, const IdleStatus& idle) {
+    out.push_back(static_cast<uint8_t>(idle.xbox_min));
+    out.push_back(static_cast<uint8_t>(idle.xbox_min >> 8));
+    out.push_back(static_cast<uint8_t>(idle.ds_min));
+    out.push_back(static_cast<uint8_t>(idle.ds_min >> 8));
+    out.push_back(idle.flags);
+    out.push_back(idle.idle_drops);
+}
+
 }  // namespace
 
 std::optional<Frame> parse_frame(std::span<const uint8_t> bytes) {
@@ -48,7 +57,7 @@ std::vector<uint8_t> encode_hello(uint32_t capabilities, std::string_view firmwa
 
 std::vector<uint8_t> encode_status(const StatusView& s) {
     const size_t count = std::min(s.slots.size(), PairingSlots::kMax);
-    auto out = start(kStatusReply, 11 + 7 * count + 3 + 4);
+    auto out = start(kStatusReply, 11 + 7 * count + 3 + 4 + (s.idle ? 6 : 0));
     out.push_back(s.family);
     out.push_back(s.connected);
     out.push_back(s.battery);
@@ -66,10 +75,19 @@ std::vector<uint8_t> encode_status(const StatusView& s) {
     out.push_back(static_cast<uint8_t>(s.info_resets >> 8));
     out.push_back(static_cast<uint8_t>(s.info_refused));
     out.push_back(static_cast<uint8_t>(s.info_refused >> 8));
+    if (s.idle) {
+        append_idle(out, *s.idle);
+    }
     return out;
 }
 
 std::vector<uint8_t> encode_bootsel_ack() { return start(kBootselReply, 0); }
+
+std::vector<uint8_t> encode_set_idle_reply(const IdleStatus& idle) {
+    auto out = start(kSetIdleReply, 6);
+    append_idle(out, idle);
+    return out;
+}
 
 std::vector<uint8_t> encode_error(uint8_t offending_type) {
     auto out = start(kError, 1);

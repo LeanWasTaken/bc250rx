@@ -67,27 +67,42 @@ bool is_resolvable_private(const BtAddr& addr);
 // True when addr is already bonded or the pairing window is open.
 bool admit_discovery(const BtAddr& addr, bool window_open, const PairingSlots& slots);
 
-// Controllers recently dropped by a takeover. A dropped controller that is
+// Controllers recently dropped by the receiver. A dropped controller that is
 // still on goes back to reconnecting (an Xbox advertises, a DualSense pages),
 // and as a bonded controller it would be admitted and take control straight
-// back, so it is refused for kHoldMs. One entry per bond slot; a full table
-// replaces the oldest hold.
+// back, so it is refused for the hold's duration. One entry per bond slot;
+// each entry has its own duration (takeover: kHoldMs, idle drop: kIdleHoldMs).
 class ReconnectHold {
 public:
     static constexpr uint32_t kHoldMs = 60000;
     static constexpr size_t kCapacity = 4;
 
-    void hold(const BtAddr& addr, uint32_t now_ms);
+    // Starts a hold, unless this address already has one with more time left.
+    // A full table replaces an ended entry first, else the one with the least
+    // time left (ties: the lowest index).
+    void hold(const BtAddr& addr, uint32_t now_ms, uint32_t duration_ms = kHoldMs);
     bool held(const BtAddr& addr, uint32_t now_ms) const;
+    // Frees ended entries, so one cannot read as held again when the 32-bit
+    // millisecond counter wraps back to its start.
+    void prune(uint32_t now_ms);
 
 private:
     struct Entry {
         BtAddr addr{};
         uint32_t since_ms = 0;
+        uint32_t duration_ms = 0;
         bool used = false;
     };
+    static uint32_t remaining(const Entry& e, uint32_t now_ms);
     std::array<Entry, kCapacity> entries_{};
 };
+
+// How long an idle-dropped controller is refused. It is shorter than a
+// takeover hold: it only has to outlast the controller powering itself off.
+inline constexpr uint32_t kIdleHoldMs = 20000;
+// A session that starts this soon after an idle drop, from the same address,
+// is a return of the pad that was dropped rather than a fresh connection.
+inline constexpr uint32_t kReturnWindowMs = 60000;
 
 // Which scan to run. The radio is shared: Bluepad32's 100 % duty LE scan plus
 // periodic classic inquiry beside a connected DualSense held its link to one

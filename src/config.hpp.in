@@ -12,5 +12,7 @@ inline constexpr unsigned kSenseDebounceMs = @BC250_SENSE_DEBOUNCE_MS@;
 inline constexpr unsigned kPowerOnConfirmMs = @BC250_POWER_ON_CONFIRM_MS@;
 inline constexpr unsigned kPairHoldMs = @BC250_PAIR_HOLD_MS@;
 inline constexpr unsigned kPairWindowMs = @BC250_PAIR_WINDOW_MS@;
+inline constexpr unsigned kIdleXboxMin = @BC250_IDLE_XBOX_MIN@;
+inline constexpr unsigned kIdleDsMin = @BC250_IDLE_DS_MIN@;
 
 }  // namespace config

@@ -62,8 +62,9 @@ bool pop_event(Event& out);
 bool send_output(uint32_t session, std::span<const uint8_t> report);
 
 // Drops a session's link. A ready one's controller is then refused for
-// ReconnectHold::kHoldMs (core/pairing_slots.hpp). False when unknown.
-bool disconnect(uint32_t session);
+// hold_ms (core/pairing_slots.hpp: ReconnectHold::kHoldMs after a takeover,
+// kIdleHoldMs after an idle drop). False when unknown.
+bool disconnect(uint32_t session, uint32_t hold_ms);
 
 // The DualSense feature reports read from a live session's controller during
 // setup; null when the session is unknown. Valid until the next poll.

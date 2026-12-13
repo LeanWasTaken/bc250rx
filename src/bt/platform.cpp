@@ -579,6 +579,7 @@ void poll(btstack_timer_source_t* timer) {
     if (open != was_open) {
         logi("platform: pairing window %s\n", open ? "opened" : "closed");
     }
+    g_hold.prune(now);
     process_pending();
     update_scanning(open);
     update_led(now, g_window.open(now));
@@ -819,13 +820,13 @@ bool send_output(uint32_t session, std::span<const uint8_t> report) {
 }
 
 
-bool disconnect(uint32_t session) {
+bool disconnect(uint32_t session, uint32_t hold_ms) {
     for (Link& l : g_links) {
         if (l.dev == nullptr || l.session != session || session == 0) {
             continue;
         }
         if (l.ready) {
-            g_hold.hold(l.addr, board::now_ms());
+            g_hold.hold(l.addr, board::now_ms(), hold_ms);
         }
         logi("platform: dropping session %lu\n", static_cast<unsigned long>(session));
         // Runs on the BTstack run loop; Bluepad32 reports the disconnect

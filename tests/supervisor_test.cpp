@@ -3,6 +3,7 @@
 #include <array>
 #include <vector>
 
+#include "core/pairing_slots.hpp"
 #include "core/supervisor.hpp"
 #include "xbox/gip_translate.hpp"
 
@@ -36,6 +37,7 @@ struct Rig {
     std::vector<Bytes> usb;
     std::vector<std::pair<uint32_t, Bytes>> bt;
     std::vector<uint32_t> dropped;
+    std::vector<uint32_t> hold_ms;
     bool usb_ok = true;
     Supervisor sup{Supervisor::Io{
         [this](std::span<const uint8_t> p) {
@@ -47,10 +49,11 @@ struct Rig {
         },
         [this](uint32_t session, std::span<const uint8_t> p) { bt.emplace_back(session, Bytes(p.begin(), p.end())); },
         [](std::span<const uint8_t>) { return false; },  // no HID interface on the Series identity
-        [this](uint32_t session) {
+        [this](uint32_t session, uint32_t hold) {
             // The stop must already have gone out on the link being dropped.
             CHECK(!bt.empty() && bt.back().first == session);
             dropped.push_back(session);
+            hold_ms.push_back(hold);
         },
     }};
 
@@ -535,4 +538,408 @@ TEST(quiet_source_keeps_value) {
     CHECK(b.has_value());
     CHECK(b && b->first.percent == 70);
     CHECK(b && b->second == 1000u);  // the update time stays, so the age grows
+}
+
+TEST(a_takeover_refuses_the_dropped_controller_for_the_takeover_hold) {
+    Rig r;
+    r.connect(1);
+    r.sup.on_connected(2, Family::xbox_series);
+    CHECK_EQ(r.dropped.size(), size_t{1});
+    CHECK_EQ(r.hold_ms.size(), size_t{1});
+    if (r.hold_ms.size() == 1) {
+        CHECK_EQ(r.hold_ms[0], ReconnectHold::kHoldMs);
+    }
+}
+
+// ---- idle shutoff ---------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kMin = 60000;
+
+BtAddr pad(uint8_t last) { return BtAddr{0xc0, 0xff, 0xee, 0x00, 0x00, last}; }
+
+// A ready Xbox session whose controller address is known, on a fake clock.
+void ready(Rig& r, uint32_t session, uint8_t who, uint32_t now) {
+    r.sup.on_usb_mounted(true);
+    r.sup.on_ready(session, Family::xbox_series, pad(who), now);
+    r.sup.tick(now);
+}
+
+// As main does: the poll's clock is set before the report is delivered.
+void rep(Rig& r, uint32_t session, std::span<const uint8_t> report, uint32_t now) {
+    r.sup.advance(now);
+    r.sup.on_bt_report(session, report);
+    r.sup.tick(now);
+}
+
+}  // namespace
+
+TEST(idle_expiry_stops_the_motors_then_drops_the_link_once) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(2 * kMin - 1);
+    CHECK(r.sup.connected());
+    CHECK(r.dropped.empty());
+    r.sup.tick(2 * kMin);
+    CHECK(!r.sup.connected());
+    CHECK_EQ(r.dropped.size(), size_t{1});
+    CHECK_EQ(r.hold_ms.size(), size_t{1});
+    if (r.hold_ms.size() == 1) {
+        CHECK_EQ(r.hold_ms[0], kIdleHoldMs);
+    }
+    const auto stop = xbox::ble_rumble_stop();
+    CHECK(!r.bt.empty() && r.bt.back().second == Bytes(stop.begin(), stop.end()));
+    CHECK_EQ(r.sup.idle_drops(), uint8_t{1});
+    r.sup.tick(10 * kMin);
+    CHECK_EQ(r.dropped.size(), size_t{1});
+    CHECK_EQ(r.sup.idle_drops(), uint8_t{1});
+}
+
+TEST(idle_expiry_neutralises_the_host_even_if_the_platform_drop_does_nothing) {
+    // The Rig's bt_disconnect only records, as a real drop that found no link.
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.report(1, report_with(kBleA));
+    r.usb.clear();
+    r.sup.tick(2 * kMin);
+    CHECK(!r.sup.connected());
+    CHECK(!r.usb.empty() && is_neutral(r.usb.back()));
+}
+
+TEST(idle_activity_postpones_the_expiry_and_stale_sessions_do_not) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    rep(r, 1, report_with(0), 10000);                        // baseline
+    rep(r, 1, report_with(kBleA), 90000);                    // activity at 1:30
+    CHECK(r.dropped.empty());
+    r.sup.tick(90000 + 2 * kMin - 1);
+    CHECK(r.dropped.empty());
+    r.sup.on_bt_report(9, report_with(0));                   // another session: ignored
+    r.sup.on_bt_report(9, report_with(kBleA));
+    r.sup.tick(90000 + 2 * kMin);
+    CHECK_EQ(r.dropped.size(), size_t{1});
+}
+
+TEST(idle_a_held_button_is_one_activity_and_then_idles) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    rep(r, 1, report_with(0), 1000);
+    rep(r, 1, report_with(kBleA), 2000);
+    for (uint32_t t = 3000; t < 2000 + 2 * kMin; t += 1000) {
+        rep(r, 1, report_with(kBleA), t);
+    }
+    CHECK(r.dropped.empty());
+    rep(r, 1, report_with(kBleA), 2000 + 2 * kMin);
+    CHECK_EQ(r.dropped.size(), size_t{1});
+}
+
+TEST(idle_a_new_session_restarts_the_timer_and_the_old_pad_gets_the_takeover_hold) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.on_ready(2, Family::xbox_series, pad(2), kMin);
+    r.sup.tick(kMin);
+    CHECK_EQ(r.dropped.size(), size_t{1});
+    CHECK(r.hold_ms.size() == 1 && r.hold_ms[0] == ReconnectHold::kHoldMs);
+    r.sup.tick(2 * kMin);  // would be the old deadline
+    CHECK(r.sup.connected());
+    r.sup.tick(3 * kMin);
+    CHECK(!r.sup.connected());
+    CHECK_EQ(r.dropped.size(), size_t{2});
+}
+
+TEST(idle_same_poll_expiry_and_a_ready_for_another_pad_keeps_the_new_session) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    // The drain runs before tick: the new pad's ready replaces the session.
+    r.sup.on_ready(2, Family::xbox_series, pad(2), 2 * kMin);
+    r.sup.tick(2 * kMin);
+    CHECK(r.sup.connected());
+    CHECK_EQ(r.sup.idle_drops(), uint8_t{0});
+    CHECK_EQ(r.dropped.size(), size_t{1});
+    CHECK(r.hold_ms.size() == 1 && r.hold_ms[0] == ReconnectHold::kHoldMs);
+}
+
+TEST(idle_a_late_disconnect_event_for_the_dropped_session_is_ignored) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(2 * kMin);
+    r.sup.on_ready(2, Family::xbox_series, pad(2), 2 * kMin + 5);
+    r.sup.on_disconnected(1);  // the platform's late event
+    r.sup.tick(2 * kMin + 5);
+    CHECK(r.sup.connected());
+}
+
+TEST(idle_runs_while_the_host_is_not_mounted) {
+    Rig r;
+    r.sup.on_ready(1, Family::xbox_series, pad(1), 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.on_usb_mounted(false);
+    r.sup.tick(2 * kMin);
+    CHECK(!r.sup.connected());
+    CHECK_EQ(r.dropped.size(), size_t{1});
+}
+
+TEST(idle_overflow_keeps_the_timer) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.advance(kMin);
+    r.sup.on_bt_overflow(1);
+    r.sup.tick(2 * kMin);
+    CHECK_EQ(r.dropped.size(), size_t{1});
+}
+
+TEST(idle_a_changed_timeout_restarts_the_timer_only_when_the_active_value_changes) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{5, 0});
+    r.sup.tick(4 * kMin);
+    r.sup.set_idle_config(IdleConfig{5, 30});  // the other family: no restart
+    r.sup.tick(5 * kMin);
+    CHECK_EQ(r.dropped.size(), size_t{1});
+}
+
+TEST(idle_a_double_ready_of_the_same_session_restarts_the_timer_without_a_drop) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.on_ready(1, Family::xbox_series, pad(1), kMin);
+    r.sup.tick(kMin);
+    CHECK(r.dropped.empty());
+    CHECK(r.sup.take_power_request());
+    r.sup.tick(2 * kMin);
+    CHECK(r.sup.connected());
+    r.sup.tick(3 * kMin);
+    CHECK(!r.sup.connected());
+}
+
+TEST(idle_the_clock_is_forward_only_and_wrap_safe) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.advance(3 * kMin);
+    r.sup.tick(0);  // a late helper call must not rewind the clock
+    CHECK(!r.sup.connected());
+
+    Rig w;
+    const uint32_t start = 0xfffffff0u;
+    w.sup.on_usb_mounted(true);
+    w.sup.on_ready(1, Family::xbox_series, pad(1), start);
+    w.sup.set_idle_config(IdleConfig{2, 0});
+    w.sup.tick(start + 2 * kMin - 1);
+    CHECK(w.sup.connected());
+    w.sup.tick(start + 2 * kMin);  // wrapped past 2^32
+    CHECK(!w.sup.connected());
+}
+
+TEST(idle_the_first_clock_set_rebases_a_session_started_with_the_legacy_entry) {
+    Rig r;
+    r.sup.on_usb_mounted(true);
+    r.sup.on_connected(1, Family::xbox_series);  // stamped at the cached time 0
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(0x90000000u);  // a far first clock must not expire it
+    CHECK(r.sup.connected());
+    r.sup.tick(0x90000000u + 2 * kMin);
+    CHECK(!r.sup.connected());
+}
+
+TEST(idle_a_config_set_before_any_clock_call_expires_nothing) {
+    Rig r;
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.on_ready(1, Family::xbox_series, pad(1), 0x40000000u);
+    r.sup.tick(0x40000000u);
+    CHECK(r.sup.connected());
+}
+
+TEST(idle_a_huge_timeout_never_expires_and_is_clamped_to_off) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{65535, 65535});
+    CHECK_EQ(r.sup.idle_config().xbox_min, uint16_t{0});
+    r.sup.tick(0x70000000u);
+    CHECK(r.sup.connected());
+}
+
+TEST(idle_disconnect_ends_the_timer_and_the_next_session_rebases_the_detector) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.on_disconnected(1);
+    r.sup.tick(10 * kMin);
+    CHECK_EQ(r.sup.idle_drops(), uint8_t{0});
+    CHECK(r.dropped.empty());
+}
+
+TEST(idle_drops_saturate_at_255) {
+    Rig r;
+    r.sup.on_usb_mounted(true);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    uint32_t t = 0;
+    for (int i = 0; i < 260; ++i) {
+        r.sup.on_ready(1 + i, Family::xbox_series, pad(i & 1), t);  // not the pad just dropped
+        r.sup.tick(t);
+        t += 2 * kMin;
+        r.sup.tick(t);
+    }
+    CHECK_EQ(r.sup.idle_drops(), uint8_t{255});
+}
+
+TEST(idle_return_inside_the_window_requests_no_wake_and_is_not_idle_dropped) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.take_power_request();
+    r.sup.tick(2 * kMin);  // dropped at T = 2 min
+    CHECK(!r.sup.connected());
+    r.sup.take_power_request();
+    const uint32_t t = 2 * kMin + kReturnWindowMs - 1;
+    r.sup.on_ready(2, Family::xbox_series, pad(1), t);
+    CHECK(!r.sup.take_power_request());
+    CHECK(r.sup.ineffective());
+    r.sup.tick(t + 10 * kMin);  // untouched: never dropped, never wakes
+    CHECK(r.sup.connected());
+    CHECK(!r.sup.take_power_request());
+    CHECK_EQ(r.sup.idle_drops(), uint8_t{1});
+}
+
+TEST(idle_return_clears_the_mark_and_wakes_on_the_first_real_activity) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(2 * kMin);
+    const uint32_t t = 2 * kMin + 30000;
+    r.sup.on_ready(2, Family::xbox_series, pad(1), t);
+    r.sup.take_power_request();
+    rep(r, 2, report_with(0), t + 1000);  // baseline: not activity
+    CHECK(r.sup.ineffective());
+    CHECK(!r.sup.take_power_request());
+    rep(r, 2, report_with(kBleA), t + 2000);
+    CHECK(!r.sup.ineffective());
+    CHECK(r.sup.take_power_request());
+    r.sup.tick(t + 2000 + 2 * kMin);  // idle drop works again
+    CHECK(!r.sup.connected());
+}
+
+TEST(idle_a_session_at_the_window_is_a_normal_connect) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(2 * kMin);
+    r.sup.take_power_request();
+    r.sup.on_ready(2, Family::xbox_series, pad(1), 2 * kMin + kReturnWindowMs);
+    CHECK(r.sup.take_power_request());
+    CHECK(!r.sup.ineffective());
+}
+
+TEST(idle_a_return_by_a_different_address_or_the_legacy_entry_is_normal) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(2 * kMin);
+    r.sup.take_power_request();
+    r.sup.on_ready(2, Family::xbox_series, pad(7), 2 * kMin + 1000);
+    CHECK(r.sup.take_power_request());
+    CHECK(!r.sup.ineffective());
+
+    Rig l;
+    ready(l, 1, 1, 0);
+    l.sup.set_idle_config(IdleConfig{2, 0});
+    l.sup.tick(2 * kMin);
+    l.sup.take_power_request();
+    l.sup.on_connected(2, Family::xbox_series);
+    CHECK(l.sup.take_power_request());
+    CHECK(!l.sup.ineffective());
+}
+
+TEST(idle_the_drop_record_is_cleared_when_another_pad_became_active) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(2 * kMin);                                           // pad 1 dropped
+    r.sup.on_ready(2, Family::xbox_series, pad(2), 2 * kMin + 5000);  // pad 2 active
+    r.sup.take_power_request();
+    r.sup.on_ready(3, Family::xbox_series, pad(1), 2 * kMin + 10000);  // pad 1 returns
+    CHECK(r.sup.take_power_request());  // a normal takeover session
+    CHECK(!r.sup.ineffective());
+    CHECK(!r.hold_ms.empty() && r.hold_ms.back() == ReconnectHold::kHoldMs);
+}
+
+TEST(idle_the_drop_record_does_not_alias_after_the_counter_wraps) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(2 * kMin);  // dropped at T
+    const uint32_t t = 2 * kMin;
+    r.sup.tick(t + 0x70000000u);
+    r.sup.tick(t + 0xe0000000u);
+    r.sup.take_power_request();
+    r.sup.on_ready(2, Family::xbox_series, pad(1), t);  // the counter shows T again
+    CHECK(r.sup.take_power_request());
+    CHECK(!r.sup.ineffective());
+}
+
+TEST(idle_a_guide_edge_still_requests_power_on_a_return_session) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(2 * kMin);
+    const uint32_t t = 2 * kMin + 1000;
+    r.sup.on_ready(2, Family::xbox_series, pad(1), t);
+    r.sup.take_power_request();
+    rep(r, 2, report_with(0, 0), t + 100);
+    rep(r, 2, report_with(0, kBleGuide), t + 200);
+    CHECK(r.sup.take_power_request());
+}
+
+TEST(idle_quiet_follows_activity_host_output_and_overflow) {
+    Rig r;
+    CHECK(r.sup.quiet(0));  // no session
+    ready(r, 1, 1, 0);
+    CHECK(r.sup.quiet(0));  // nothing has happened yet
+    rep(r, 1, report_with(0), 1000);
+    rep(r, 1, report_with(kBleA), 2000);
+    CHECK(!r.sup.quiet(2000 + 9999));
+    CHECK(r.sup.quiet(2000 + 10000));
+    // Host output within 10 s.
+    r.sup.advance(100000);
+    const uint8_t rumble[] = {0x09, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    r.sup.on_usb_out(rumble);
+    CHECK(!r.sup.quiet(100000 + 9999));
+    CHECK(r.sup.quiet(100000 + 10000));
+    // An overflow within 10 s.
+    r.sup.advance(200000);
+    r.sup.on_bt_overflow(1);
+    CHECK(!r.sup.quiet(200000 + 9999));
+    CHECK(r.sup.quiet(200000 + 10000));
+}
+
+TEST(idle_quiet_stamps_activity_even_when_the_timeout_is_off) {
+    Rig r;
+    ready(r, 1, 1, 0);  // default config {0,0}
+    rep(r, 1, report_with(0), 1000);
+    rep(r, 1, report_with(kBleA), 2000);
+    CHECK(!r.sup.quiet(5000));
+}
+
+TEST(idle_quiet_is_true_past_two_to_the_31_ms_with_unset_stamps) {
+    Rig r;
+    ready(r, 1, 1, 0);
+    CHECK(r.sup.quiet(0x80000000u + 5));
+}
+
+TEST(idle_a_charging_xbox_is_not_exempt) {
+    // Xbox reports no power source, so the timer just runs.
+    Rig r;
+    ready(r, 1, 1, 0);
+    r.sup.set_idle_config(IdleConfig{2, 0});
+    r.sup.tick(2 * kMin);
+    CHECK(!r.sup.connected());
 }

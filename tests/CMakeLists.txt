@@ -61,6 +61,8 @@ add_test(NAME pairing_window COMMAND pairing_window_test)
 add_executable(supervisor_test
     supervisor_test.cpp
     ../src/core/supervisor.cpp
+    ../src/core/idle_activity.cpp
+    ../src/core/idle_policy.cpp
     ../src/sony/ds5_translate.cpp
     ../src/xbox/gip_translate.cpp
 )
@@ -143,9 +145,71 @@ add_test(NAME identity_switch COMMAND identity_switch_test)
 add_executable(supervisor_ds5_test
     supervisor_ds5_test.cpp
     ../src/core/supervisor.cpp
+    ../src/core/idle_activity.cpp
+    ../src/core/idle_policy.cpp
     ../src/sony/ds5_translate.cpp
     ../src/xbox/gip_translate.cpp
 )
 target_include_directories(supervisor_ds5_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
 target_compile_options(supervisor_ds5_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME supervisor_ds5 COMMAND supervisor_ds5_test)
+
+add_executable(idle_activity_test
+    idle_activity_test.cpp
+    ../src/core/idle_activity.cpp
+    ../src/sony/ds5_translate.cpp
+    ../src/xbox/gip_translate.cpp
+)
+target_include_directories(idle_activity_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(idle_activity_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME idle_activity COMMAND idle_activity_test)
+
+add_executable(idle_policy_test
+    idle_policy_test.cpp
+    ../src/core/idle_policy.cpp
+)
+target_include_directories(idle_policy_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(idle_policy_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME idle_policy COMMAND idle_policy_test)
+
+add_executable(idle_config_test
+    idle_config_test.cpp
+    ../src/core/idle_config.cpp
+)
+target_include_directories(idle_config_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(idle_config_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME idle_config COMMAND idle_config_test)
+
+# Build-default validation (no SDK needed): good values pass, bad ones fail
+# with the message the root configure prints.
+foreach(good 0 2 15 720)
+    add_test(NAME idle_minutes_ok_${good}
+        COMMAND ${CMAKE_COMMAND} -DNAME=BC250_IDLE_DS_MIN "-DVALUE=${good}"
+                -P ${CMAKE_CURRENT_LIST_DIR}/idle_minutes_check.cmake)
+endforeach()
+foreach(bad 1 721 abc 015 -3)
+    add_test(NAME idle_minutes_rejects_${bad}
+        COMMAND ${CMAKE_COMMAND} -DNAME=BC250_IDLE_DS_MIN "-DVALUE=${bad}"
+                -P ${CMAKE_CURRENT_LIST_DIR}/idle_minutes_check.cmake)
+    set_tests_properties(idle_minutes_rejects_${bad} PROPERTIES
+        PASS_REGULAR_EXPRESSION "must be 0 or 2")
+endforeach()
+add_test(NAME idle_minutes_rejects_empty
+    COMMAND ${CMAKE_COMMAND} -DNAME=BC250_IDLE_DS_MIN "-DVALUE=" -P ${CMAKE_CURRENT_LIST_DIR}/idle_minutes_check.cmake)
+set_tests_properties(idle_minutes_rejects_empty PROPERTIES PASS_REGULAR_EXPRESSION "must be 0 or 2")
+
+add_test(NAME idle_defaults
+    COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_CURRENT_LIST_DIR}/.. -P ${CMAKE_CURRENT_LIST_DIR}/idle_defaults_check.cmake)
+
+add_executable(idle_store_test
+    idle_store_test.cpp
+    ../src/core/idle_store.cpp
+)
+target_include_directories(idle_store_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(idle_store_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME idle_store COMMAND idle_store_test)
+
+# Host tool test: the pure parsing and argument handling of side_status.py.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME side_status_py
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_LIST_DIR}/../tools/test_side_status.py)

@@ -5,6 +5,25 @@
 namespace bc250 {
 
 void Supervisor::on_connected(uint32_t session, Family family) {
+    begin_session(session, family, nullptr);
+}
+
+void Supervisor::on_ready(uint32_t session, Family family, const BtAddr& addr, uint32_t now_ms) {
+    advance(now_ms);
+    begin_session(session, family, &addr);
+}
+
+void Supervisor::begin_session(uint32_t session, Family family, const BtAddr* addr) {
+    // A second ready for the live session is not a new controller: it keeps a
+    // return's mark and, being marked, requests no wake.
+    const bool again = active_ != 0 && active_ == session;
+    const bool was_ineffective = again && ineffective_;
+    bool is_return = false;
+    if (!again) {
+        is_return = addr != nullptr && drop_ && drop_->addr == *addr &&
+                    now_ms_ - drop_->at_ms < kReturnWindowMs;
+        drop_.reset();  // used, or for another controller
+    }
     if (active_ != 0) {
         // A motor the host left running would keep going until the link is
         // gone. Tell it to stop while family_ still names it, then drop it.
@@ -16,14 +35,18 @@ void Supervisor::on_connected(uint32_t session, Family family) {
             io_.bt_send(active_, stop);
         }
         if (active_ != session) {
-            io_.bt_disconnect(active_);
+            io_.bt_disconnect(active_, ReconnectHold::kHoldMs);
         }
         on_disconnected(active_);
     }
     active_ = session;
     family_ = family;
+    active_addr_ = addr != nullptr ? std::optional<BtAddr>(*addr) : std::nullopt;
     neutralise_state();
-    power_request_ = true;
+    policy_.start(family, now_ms_);
+    detector_.rebase();
+    ineffective_ = is_return || was_ineffective;
+    power_request_ = !ineffective_;
 }
 
 void Supervisor::on_disconnected(uint32_t session) {
@@ -32,6 +55,10 @@ void Supervisor::on_disconnected(uint32_t session) {
     }
     active_ = 0;
     family_ = Family::none;
+    active_addr_.reset();
+    ineffective_ = false;
+    policy_.stop();
+    detector_.rebase();
     // Neutral goes first and replaces anything queued: a held button must not
     // outlive the controller.
     recover(false);
@@ -43,6 +70,8 @@ void Supervisor::on_bt_overflow(uint32_t session) {
     if (session == 0 || session != active_) {
         return;
     }
+    last_overflow_ms_ = now_ms_;  // the reports are lost, not the user's activity
+    detector_.rebase();
     recover(false);
     // current_ may have missed a release; the next report replaces it.
     current_ = xbox::gip_neutral_input(0);
@@ -61,6 +90,12 @@ void Supervisor::on_bt_report(uint32_t session, std::span<const uint8_t> report)
         if (!usb) {
             return;  // malformed or another report: keep the last valid state
         }
+        if (detector_.on_ds5(*usb, now_ms_)) {
+            on_activity();
+        }
+        // Held while the status byte reports anything but discharging
+        // (charging, full, a charge fault): such a pad may not power off.
+        policy_.set_held((*usb)[sony::kUsbStatusOffset] >> 4 != 0, now_ms_);
         const bool ps = sony::ps_pressed(*usb);
         if (ps && !ds_ps_) {
             power_request_ = true;
@@ -73,6 +108,9 @@ void Supervisor::on_bt_report(uint32_t session, std::span<const uint8_t> report)
     }
     if (family_ != Family::xbox_series) {
         return;
+    }
+    if (detector_.on_xbox(report, now_ms_)) {
+        on_activity();
     }
     const auto input = xbox::gip_input_from_ble(report, 0);
     const auto guide = xbox::ble_guide(report);
@@ -113,6 +151,7 @@ void Supervisor::on_usb_out(std::span<const uint8_t> packet) {
         return;
     }
     if (const auto rumble = xbox::ble_rumble_from_gip(packet)) {
+        last_host_out_ms_ = now_ms_;
         io_.bt_send(active_, *rumble);
     }
 }
@@ -122,6 +161,7 @@ void Supervisor::on_hid_out(std::span<const uint8_t> report) {
         return;
     }
     if (const auto out = sony::bt_output_from_usb(report, ds_out_seq_)) {
+        last_host_out_ms_ = now_ms_;
         ++ds_out_seq_;
         io_.bt_send(active_, *out);
     }
@@ -158,7 +198,80 @@ void Supervisor::on_usb_mounted(bool mounted, Family identity) {
     flush();
 }
 
+// The first call sets the clock; later calls only move it forward. A session
+// that started before the clock was set was stamped with the cached 0, so it
+// restarts here rather than expiring against a far-away first time.
+void Supervisor::set_clock(uint32_t now_ms) {
+    if (!clock_set_) {
+        clock_set_ = true;
+        now_ms_ = now_ms;
+        if (active_ != 0) {
+            policy_.start(family_, now_ms_);
+            detector_.rebase();
+        }
+        return;
+    }
+    if (static_cast<int32_t>(now_ms - now_ms_) > 0) {
+        now_ms_ = now_ms;
+    }
+}
+
+void Supervisor::advance(uint32_t now_ms) { set_clock(now_ms); }
+
+void Supervisor::on_activity() {
+    policy_.activity(now_ms_);
+    last_activity_ms_ = now_ms_;
+    if (ineffective_) {
+        // A person is evidently there: the wake the connect did not request.
+        ineffective_ = false;
+        power_request_ = true;
+    }
+}
+
+void Supervisor::set_idle_config(IdleConfig config) {
+    // IdlePolicy ignores minutes above the maximum; store what it will use.
+    if (config.xbox_min > IdlePolicy::kMaxMinutes) config.xbox_min = 0;
+    if (config.ds_min > IdlePolicy::kMaxMinutes) config.ds_min = 0;
+    idle_cfg_ = config;
+    policy_.set_timeouts(config.xbox_min, config.ds_min, now_ms_);
+}
+
+bool Supervisor::quiet(uint32_t now_ms) const {
+    if (active_ == 0) {
+        return true;
+    }
+    const auto old = [now_ms](const std::optional<uint32_t>& stamp) {
+        return !stamp || now_ms - *stamp >= 10000;
+    };
+    return old(last_activity_ms_) && old(last_host_out_ms_) && old(last_overflow_ms_);
+}
+
+// The takeover sequence for the active session: the family's output stop, the
+// drop, then the session ends here, so the host is neutral at once even if the
+// platform finds no link to drop.
+void Supervisor::expire_idle() {
+    if (family_ == Family::xbox_series) {
+        const auto stop = xbox::ble_rumble_stop();
+        io_.bt_send(active_, stop);
+    } else if (family_ == Family::dualsense) {
+        const auto stop = sony::bt_output_stop(ds_out_seq_++);
+        io_.bt_send(active_, stop);
+    }
+    io_.bt_disconnect(active_, kIdleHoldMs);
+    if (active_addr_) {
+        drop_ = Drop{*active_addr_, now_ms_};
+    }
+    if (idle_drops_ < 255) {
+        ++idle_drops_;
+    }
+    on_disconnected(active_);
+}
+
 void Supervisor::tick(uint32_t now_ms) {
+    set_clock(now_ms);
+    if (drop_ && now_ms_ - drop_->at_ms >= kReturnWindowMs) {
+        drop_.reset();
+    }
     if (ds_report_seen_) {
         // The status byte arrives with every report, so the reading is as old
         // as the newest report.
@@ -176,6 +289,9 @@ void Supervisor::tick(uint32_t now_ms) {
             push_input(current_);
             flush();
         }
+    }
+    if (active_ != 0 && !ineffective_ && policy_.expired(now_ms_)) {
+        expire_idle();
     }
 }
 

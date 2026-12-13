@@ -131,7 +131,17 @@ bool admit_discovery(const BtAddr& addr, bool window_open, const PairingSlots& s
     return window_open || slots.contains(addr);
 }
 
-void ReconnectHold::hold(const BtAddr& addr, uint32_t now_ms) {
+// Time left on an entry, 0 once it ended. Unsigned elapsed time stays correct
+// across the counter wrap.
+uint32_t ReconnectHold::remaining(const Entry& e, uint32_t now_ms) {
+    if (!e.used) {
+        return 0;
+    }
+    const uint32_t elapsed = now_ms - e.since_ms;
+    return elapsed < e.duration_ms ? e.duration_ms - elapsed : 0;
+}
+
+void ReconnectHold::hold(const BtAddr& addr, uint32_t now_ms, uint32_t duration_ms) {
     Entry* target = nullptr;
     for (Entry& e : entries_) {
         if (e.used && e.addr == addr) {
@@ -139,30 +149,41 @@ void ReconnectHold::hold(const BtAddr& addr, uint32_t now_ms) {
             break;
         }
     }
-    for (Entry& e : entries_) {
-        if (target == nullptr && !e.used) {
-            target = &e;
+    if (target != nullptr) {
+        if (remaining(*target, now_ms) > duration_ms) {
+            return;  // the existing hold outlasts this one
         }
-    }
-    if (target == nullptr) {
-        // Oldest by elapsed time, which stays correct across the counter wrap.
+    } else {
+        // An ended or unused entry first, else the least time left; the lowest
+        // index wins a tie.
         target = &entries_[0];
         for (Entry& e : entries_) {
-            if (now_ms - e.since_ms > now_ms - target->since_ms) {
+            if (remaining(e, now_ms) < remaining(*target, now_ms)) {
                 target = &e;
             }
         }
     }
-    *target = Entry{addr, now_ms, true};
+    target->addr = addr;
+    target->since_ms = now_ms;
+    target->duration_ms = duration_ms;
+    target->used = true;
 }
 
 bool ReconnectHold::held(const BtAddr& addr, uint32_t now_ms) const {
     for (const Entry& e : entries_) {
         if (e.used && e.addr == addr) {
-            return now_ms - e.since_ms < kHoldMs;
+            return remaining(e, now_ms) > 0;
         }
     }
     return false;
+}
+
+void ReconnectHold::prune(uint32_t now_ms) {
+    for (Entry& e : entries_) {
+        if (e.used && remaining(e, now_ms) == 0) {
+            e = Entry{};
+        }
+    }
 }
 
 ScanMode scan_mode(bool window_open, int connected_sessions) {

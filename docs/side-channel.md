@@ -1,7 +1,8 @@
 # Side channel protocol v1
 
-A status channel next to the Xbox GIP interface. Its only command reboots
-the receiver into the USB bootloader for flashing. It carries no input, no
+A status channel next to the Xbox GIP interface. Its commands reboot the
+receiver into the USB bootloader for flashing and set the idle shutoff
+minutes. It carries no input, no
 rumble and no secrets: pairing keys never leave the receiver.
 
 ## Transport
@@ -52,6 +53,8 @@ the packet is ignored: the receiver sends no reply.
 | `0x82` | STATUS reply | receiver to host | see below |
 | `0x03` | BOOTSEL request | host to receiver | ASCII `BOOT` (4 bytes) |
 | `0x83` | BOOTSEL reply | receiver to host | empty |
+| `0x04` | SET_IDLE request | host to receiver | ASCII `ID`, `u16` Xbox minutes, `u16` DualSense minutes, little-endian (capability bit 4) |
+| `0x84` | SET_IDLE reply | receiver to host | idle settings, 6 bytes (below) |
 | `0xFF` | ERROR | receiver to host | `u8` offending request type |
 
 Any other request type is answered with ERROR carrying that type.
@@ -61,7 +64,7 @@ Any other request type is answered with ERROR carrying that type.
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 1 | `proto`, currently 1 |
-| 1 | 4 | capabilities, `u32`; bit 0 = STATUS supported, bit 1 = STATUS carries battery detail, bit 2 = STATUS carries device-info reader counters, bit 3 = BOOTSEL supported |
+| 1 | 4 | capabilities, `u32`; bit 0 = STATUS supported, bit 1 = STATUS carries battery detail, bit 2 = STATUS carries device-info reader counters, bit 3 = BOOTSEL supported, bit 4 = idle shutoff settings in STATUS and SET_IDLE supported |
 | 5 | 0..32 | firmware version, ASCII, not terminated (the rest of the payload) |
 
 The firmware version is `git describe --tags --always` plus `-dirty` when
@@ -84,6 +87,7 @@ git checkout). It is cut to 32 bytes by shortening the describe part, so the
 | 12+7*n | 2 | battery age in seconds, `u16` little-endian (capability bit 1) |
 | 14+7*n | 2 | device-info reader resets, `u16` little-endian (capability bit 2) |
 | 16+7*n | 2 | device-info queries refused, `u16` little-endian (capability bit 2) |
+| 18+7*n | 6 | idle settings (capability bit 4), see below |
 
 Power status values: `0` disabled (built without `BC250_POWER_CONTROL`),
 `1` unknown, `2` off, `3` on, `4` pulsing, `5` confirming, `6` fault.
@@ -116,7 +120,36 @@ The slot list is the remembered controllers in storage order. Only the
 address and family are reported; link keys and other bond data are never
 included.
 
-The largest STATUS frame is 50 bytes.
+The largest STATUS frame is 50 bytes without the idle settings and 56 with
+them (a 52-byte payload).
+
+### Idle settings (6 bytes)
+
+Found at offset `18+7*n` of STATUS and as the whole payload of a SET_IDLE
+reply.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 2 | Xbox idle minutes, `u16` little-endian; `0` = off |
+| 2 | 2 | DualSense idle minutes, `u16` little-endian; `0` = off |
+| 4 | 1 | flags: bit 0 Xbox can be shut off, bit 1 DualSense can be shut off, bit 2 a change is waiting to be saved to flash, bit 3 the session is a returned pad that has not been touched yet |
+| 5 | 1 | idle drops since boot, saturating at 255 (expiries, not confirmed power-offs) |
+
+### SET_IDLE request (`0x04`)
+
+Payload (6 bytes): the ASCII tag `ID`, then `u16` Xbox minutes and `u16`
+DualSense minutes, little-endian. A wrong tag or length is answered with ERROR,
+so a stray packet cannot change the settings. Each
+is `0` (off) or `2..720`, or `0xFFFF` to leave that family unchanged, so a
+request of all `0xFFFF` only reads the settings. Both fields are checked
+before either is applied; a request with a bad value, a non-zero value for a
+family that cannot be shut off, or any other payload length is answered with
+ERROR and changes nothing. Firmware without capability bit 4 answers ERROR.
+The reply is the resulting idle settings. The settings are saved to flash
+10 to 70 seconds later, once the pad has been quiet for about 10 s. The packet
+itself is not authenticated, like the rest of this channel. A reply that cannot be sent at
+once can be replaced by a newer one, so a host that gets no reply should read
+STATUS instead of assuming the change failed.
 
 ### BOOTSEL request (`0x03`)
 

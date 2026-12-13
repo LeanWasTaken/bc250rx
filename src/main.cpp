@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <optional>
 #include <vector>
 #include <string_view>
 #include <span>
@@ -11,6 +12,8 @@
 #include "board/board.hpp"
 #include "core/bootsel_timer.hpp"
 #include "core/identity_record.hpp"
+#include "core/idle_config.hpp"
+#include "core/idle_store.hpp"
 #include "core/power_policy.hpp"
 #include "core/side_protocol.hpp"
 #include "core/supervisor.hpp"
@@ -69,7 +72,7 @@ bc250::Supervisor g_supervisor{bc250::Supervisor::Io{
     [](std::span<const uint8_t> packet) { return bc250::usb::gip_send(packet); },
     [](uint32_t session, std::span<const uint8_t> report) { bt::send_output(session, report); },
     [](std::span<const uint8_t> report) { return bc250::usb::hid_send(report); },
-    [](uint32_t session) { bt::disconnect(session); },
+    [](uint32_t session, uint32_t hold_ms) { bt::disconnect(session, hold_ms); },
 }};
 
 // The presented USB identity and the record of it kept in flash (BTstack's
@@ -115,6 +118,57 @@ void save_identity() {
     if (tlv->store_tag(ctx, kIdentityTag, bytes.data(), static_cast<uint32_t>(bytes.size())) != 0) {
         std::printf("identity: storing the USB identity failed\n");
     }
+}
+
+// Idle shutoff settings, in their own TLV record so a change never rewrites
+// the identity or the bonds. Boot loads and never writes: only a SET_IDLE
+// marks the store dirty, so an unconfigured receiver keeps following the
+// build defaults.
+constexpr uint32_t kIdleTag = (uint32_t{'B'} << 24) | (uint32_t{'C'} << 16) | (uint32_t{'I'} << 8) | uint32_t{'L'};
+constexpr bc250::IdleConfig kIdleDefaults{config::kIdleXboxMin, config::kIdleDsMin};
+static_assert(bc250::valid_idle_minutes(config::kIdleXboxMin) && bc250::valid_idle_minutes(config::kIdleDsMin),
+              "BC250_IDLE_*_MIN must be 0 or 2..720");
+std::optional<bc250::IdleStore> g_idle_store;
+
+void load_idle() {
+    void* ctx = nullptr;
+    const btstack_tlv_t* tlv = identity_tlv(&ctx);
+    std::optional<bc250::IdleConfig> stored;
+    if (tlv != nullptr) {
+        // Larger than the record so a longer, corrupt one is not truncated into
+        // a valid-looking one.
+        std::array<uint8_t, 8> buf{};
+        const int n = tlv->get_tag(ctx, kIdleTag, buf.data(), buf.size());
+        if (n > 0) {
+            stored = bc250::parse_idle(std::span<const uint8_t>(buf.data(), static_cast<size_t>(n)));
+        }
+    }
+    g_supervisor.set_idle_config(bc250::resolve_boot_config(stored, kIdleDefaults, bc250::kSupported));
+    g_idle_store.emplace(stored);
+    if (tlv == nullptr) {
+        g_idle_store->give_up();
+    }
+}
+
+bool save_idle() {
+    void* ctx = nullptr;
+    const btstack_tlv_t* tlv = identity_tlv(&ctx);
+    if (tlv == nullptr) {
+        return false;
+    }
+    const std::vector<uint8_t> bytes = bc250::serialize_idle(g_idle_store->config());
+    if (tlv->store_tag(ctx, kIdleTag, bytes.data(), static_cast<uint32_t>(bytes.size())) != 0) {
+        std::printf("idle: storing the settings failed\n");
+        return false;
+    }
+    return true;
+}
+
+// A SET_IDLE took effect: the supervisor uses it now (cached clock), the
+// store schedules the flash write.
+void apply_idle(bc250::IdleConfig config) {
+    g_supervisor.set_idle_config(config);
+    g_idle_store->set(config, board::now_ms());
 }
 
 std::span<const uint8_t> feature_report(uint8_t report_id) {
@@ -259,6 +313,26 @@ void power_poll(uint32_t now) {
 std::array<uint8_t, bc250::side::kMaxFrame> g_side_reply{};
 size_t g_side_reply_len = 0;
 
+bc250::side::IdleStatus idle_status() {
+    return bc250::side::make_idle_status(g_supervisor.idle_config(), bc250::kSupported,
+                                         g_idle_store && g_idle_store->pending(), g_supervisor.ineffective(),
+                                         g_supervisor.idle_drops());
+}
+
+// SET_IDLE handler. A request of all 0xFFFF is a query and changes nothing; any
+// other valid request goes through the store, which persists an explicit choice
+// once even when it equals the build default.
+std::optional<bc250::side::IdleStatus> on_set_idle(const bc250::IdleRequest& request) {
+    const auto applied = bc250::apply_request(g_supervisor.idle_config(), request, bc250::kSupported);
+    if (!applied) {
+        return std::nullopt;
+    }
+    if (request.xbox_min != 0xffff || request.ds_min != 0xffff) {
+        apply_idle(*applied);
+    }
+    return idle_status();
+}
+
 bc250::side::StatusView side_status() {
     bc250::side::StatusView v;
     v.family = static_cast<uint8_t>(g_supervisor.active_family());
@@ -275,6 +349,7 @@ bc250::side::StatusView side_status() {
     const auto info = bt::info_reader_counters();
     v.info_resets = info.resets;
     v.info_refused = info.refused;
+    v.idle = idle_status();
     return v;
 }
 
@@ -299,7 +374,7 @@ void on_side_request(std::span<const uint8_t> packet) {
     if (g_bootsel.pending()) {
         return;  // a newer reply would replace the BOOTSEL ack the host waits for
     }
-    const auto reply = bc250::side::handle_request(packet, config::kFirmwareVersion, side_status);
+    const auto reply = bc250::side::handle_request(packet, config::kFirmwareVersion, side_status, on_set_idle);
     if (reply.empty() || reply.size() > g_side_reply.size()) {
         return;
     }
@@ -311,12 +386,12 @@ void on_side_request(std::span<const uint8_t> packet) {
     side_flush();
 }
 
-void drain_bt_events() {
+void drain_bt_events(uint32_t now) {
     bt::Event e;
     while (bt::pop_event(e)) {
         switch (e.type) {
             case bt::EventType::ready:
-                g_supervisor.on_connected(e.session, e.family);
+                g_supervisor.on_ready(e.session, e.family, e.addr, now);
                 present_for(e);
                 break;
             case bt::EventType::report:
@@ -329,7 +404,7 @@ void drain_bt_events() {
                 if (e.battery_failed) {
                     g_supervisor.on_battery_failed(e.session);
                 } else {
-                    g_supervisor.on_battery(e.session, e.battery, board::now_ms());
+                    g_supervisor.on_battery(e.session, e.battery, now);
                 }
                 break;
             case bt::EventType::disconnected:
@@ -353,10 +428,16 @@ void on_gip_out(std::span<const uint8_t> packet) {
 // low-priority interrupt, not thread mode.
 void usb_poll(btstack_timer_source_t* timer) {
     const uint32_t now = board::now_ms();
+    // The supervisor stamps reports and sessions with this poll's time, so the
+    // clock moves before anything is delivered to it.
+    g_supervisor.advance(now);
     watchdog_update();
     bc250::usb::usb_task();
-    drain_bt_events();
+    drain_bt_events(now);
     g_supervisor.tick(now);
+    if (g_idle_store && g_idle_store->should_write(now, g_supervisor.quiet(now))) {
+        g_idle_store->wrote(save_idle(), now);
+    }
     identity_poll(now);
     power_poll(now);
     bc250::usb::gip_poll(now);
@@ -537,6 +618,7 @@ int main() {
         return 1;
     }
     load_identity();
+    load_idle();
     g_switch = bc250::usb::IdentitySwitch{g_record.family};
     bc250::usb::set_presented(g_record.family);
     if (!tud_init(BOARD_TUD_RHPORT)) {

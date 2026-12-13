@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs the same checks and builds before publishing.
+  workflow_call:
 
 permissions:
   contents: read
@@ -62,7 +64,16 @@ jobs:
             -DBC250_DEV_LOG=${{ matrix.build == 'dev' && 'ON' || 'OFF' }}
           ninja -C build
 
+      - name: Name the build after its version
+        run: |
+          # `git describe` is the version the firmware reports over the side
+          # channel: a tag such as v0.1.0, or v0.1.0-14-gabc1234 between tags.
+          version=$(git describe --tags --always)
+          mkdir dist
+          cp build/bc250_receiver.uf2 "dist/bc250rx-$version-${{ matrix.build }}.uf2"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: bc250_receiver-${{ matrix.build }}
-          path: build/bc250_receiver.uf2
+          name: bc250rx-${{ matrix.build }}
+          path: dist/*.uf2
+          retention-days: 30

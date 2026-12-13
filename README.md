@@ -22,6 +22,7 @@ machine's power button from the controller.
 - [Features](#features)
 - [Supported controllers](#supported-controllers)
 - [What you need](#what-you-need)
+- [Downloads and versions](#downloads-and-versions)
 - [Getting started](#getting-started)
 - [Using the receiver](#using-the-receiver)
   ([pairing](#pairing), [switching](#switching-controllers),
@@ -78,12 +79,29 @@ that does.
 - Optional, for power control: an optocoupler and a few wires to the BC-250's
   power-button header (see [Power button control](#power-button-control)).
 
+## Downloads and versions
+
+Releases follow [Semantic Versioning](https://semver.org/) (`vMAJOR.MINOR.PATCH`)
+and are published on the
+[Releases page](https://github.com/LeanWasTaken/bc250rx/releases) as a `.uf2`
+with a SHA-256 checksum. Versions below 1.0.0 are still being validated on
+hardware, so behaviour can change between minor releases; from 1.0.0 an update
+is meant to keep your settings and pairings.
+
+Every push to `main` is also built by
+[CI](https://github.com/LeanWasTaken/bc250rx/actions/workflows/ci.yml). Open a
+run to download its `.uf2` files, which are kept for 30 days; GitHub asks you to
+sign in for that. The firmware reports its version over the side channel, and
+`tools/side_status.py` prints it. How releases are cut is described in
+[RELEASING.md](RELEASING.md).
+
 ## Getting started
 
-1. **Build the firmware** as described in
-   [Building from source](#building-from-source).
-2. **Flash it.** Hold BOOTSEL while plugging the Pico in, then copy
-   `bc250_receiver.uf2` to the USB drive that appears (`RPI-RP2` on a Pico W).
+1. **Get the firmware.** Download the latest `bc250rx-<version>.uf2` from the
+   [Releases page](https://github.com/LeanWasTaken/bc250rx/releases), or build
+   it as described in [Building from source](#building-from-source).
+2. **Flash it.** Hold BOOTSEL while plugging the Pico in, then copy the `.uf2`
+   to the USB drive that appears (`RPI-RP2` on a Pico W).
 3. **Pair a controller.** Hold BOOTSEL on the running Pico for 3 seconds; the
    LED blinks fast for 30 seconds. Within that time, put the controller in
    pairing mode:

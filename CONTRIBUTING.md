@@ -99,3 +99,10 @@ Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.
 - Say in the description what you tested on real hardware, with which
   controller and host. Changes to Bluetooth or USB behaviour need a hardware
   test.
+
+## Releases
+
+Maintainers publish releases by pushing a version tag; see
+[RELEASING.md](RELEASING.md) for how versions are chosen and what a breaking
+change is. Mark a breaking commit with `!` after the type or a
+`BREAKING CHANGE:` footer.

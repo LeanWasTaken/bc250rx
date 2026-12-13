@@ -50,6 +50,15 @@ target_include_directories(pairing_slots_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} 
 target_compile_options(pairing_slots_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME pairing_slots COMMAND pairing_slots_test)
 
+add_executable(admission_queue_test
+    admission_queue_test.cpp
+    ../src/core/admission_queue.cpp
+    ../src/core/pairing_slots.cpp
+)
+target_include_directories(admission_queue_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(admission_queue_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME admission_queue COMMAND admission_queue_test)
+
 add_executable(pairing_window_test
     pairing_window_test.cpp
     ../src/core/pairing_window.cpp

@@ -108,6 +108,7 @@ add_executable(bc250_receiver
     src/core/idle_store.cpp
     src/core/idle_policy.cpp
     src/core/info_reader_guard.cpp
+    src/core/admission_queue.cpp
     src/core/pairing_slots.cpp
     src/core/pairing_window.cpp
     src/core/power_policy.cpp

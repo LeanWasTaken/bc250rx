@@ -59,6 +59,26 @@ hardware layers stay thin: `src/bt/` (Bluepad32 and BTstack), `src/usb/`
   distributing it with the firmware, and is recorded in
   [THIRD_PARTY.md](THIRD_PARTY.md).
 
+## AI-assisted contributions
+
+Code written with the help of AI tools is welcome. The contributor who submits
+it is fully responsible for it, exactly as for code they wrote by hand, and
+must have verified it before opening a pull request:
+
+- **It builds.** You have built the firmware and run the host tests yourself,
+  and the result is clean.
+- **It works as intended.** You have run it, not just read it, and you can
+  explain what it does and why. Changes to Bluetooth, USB or power behaviour
+  are tested on real hardware, and the pull request says how.
+- **You understand it.** You can answer review questions about the change
+  without referring back to the tool that produced it.
+
+Tool output that nobody has built, run and understood is not a contribution,
+and pull requests that fall short of this may be closed without a detailed
+review. The licence rules under [Guidelines](#guidelines) apply in full: do not
+submit generated code that reproduces material from a source whose licence does
+not allow distributing it with the firmware.
+
 ## Commits
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):

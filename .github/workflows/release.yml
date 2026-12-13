@@ -4,8 +4,10 @@ name: Release
 # the next version: the workflow works the number out from the commit types,
 # builds and tests that commit, and shows the commits and the hardware checks
 # in the run summary. It then waits for the owner to approve the `release`
-# environment; only then is the release created. A newer proposal retires an
-# older one that is still waiting. See the Releases section of CONTRIBUTING.md.
+# environment; only then is the release created. Once a newer automatic
+# proposal has passed CI it retires older automatic ones still waiting; a
+# manually requested candidate is left alone. Versions are counted from the
+# published releases, not from tags. See the Releases section of CONTRIBUTING.md.
 on:
   push:
     branches: [main]
@@ -21,16 +23,22 @@ permissions:
 
 jobs:
   propose:
+    # Releases are only ever made from main, including manual ones.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      actions: write
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+
+      - name: List the published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
+            --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/released.txt"
 
       - name: Work out the version
         id: version
@@ -42,27 +50,17 @@ jobs:
         run: |
           tag="$INPUT_VERSION"
           if [ -z "$tag" ]; then
-            tag=$(python3 -I tools/release.py next --ref "$GITHUB_SHA")
+            tag=$(python3 -I tools/release.py next --ref "$GITHUB_SHA" --released "$RUNNER_TEMP/released.txt")
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [ -z "$tag" ]; then
             echo "Nothing to release: no feature, fix or breaking change since the last release." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          python3 -I tools/release.py check --tag "$tag" --ref "$GITHUB_SHA" --branch origin/main
-          python3 -I tools/release.py summary --tag "$tag" --ref "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Retire older proposals
-        if: steps.version.outputs.tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Runs paused for approval have the status "waiting"; one that was
-          # approved is already running and is left alone.
-          gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --status waiting \
-            --json databaseId --jq '.[].databaseId' |
-            grep -vx "$GITHUB_RUN_ID" |
-            while read -r id; do gh run cancel -R "$GITHUB_REPOSITORY" "$id"; done
+          python3 -I tools/release.py check --tag "$tag" --ref "$GITHUB_SHA" --branch origin/main \
+            --released "$RUNNER_TEMP/released.txt"
+          python3 -I tools/release.py summary --tag "$tag" --ref "$GITHUB_SHA" \
+            --released "$RUNNER_TEMP/released.txt" >> "$GITHUB_STEP_SUMMARY"
 
   ci:
     needs: propose
@@ -70,6 +68,26 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       version: ${{ needs.propose.outputs.tag }}
+
+  retire:
+    # Only after this proposal's own build and tests passed, so a failed
+    # replacement never displaces a tested candidate.
+    needs: [propose, ci]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Retire older automatic proposals
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Runs paused for approval have the status "waiting"; one that was
+          # approved is already running. Manual (workflow_dispatch) runs and
+          # newer runs are kept.
+          gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --event push --status waiting \
+            --json databaseId,number --jq ".[] | select(.number < $GITHUB_RUN_NUMBER) | .databaseId" |
+            while read -r id; do gh run cancel -R "$GITHUB_REPOSITORY" "$id"; done
 
   publish:
     needs: [propose, ci]
@@ -84,7 +102,7 @@ jobs:
     env:
       TAG: ${{ needs.propose.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -96,7 +114,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bc250rx-release
           path: dist
@@ -108,9 +126,14 @@ jobs:
           sha256sum "bc250rx-$TAG.uf2" > "bc250rx-$TAG.uf2.sha256"
 
       - name: Write the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
+            --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/released.txt"
           sha=$(cut -d' ' -f1 "dist/bc250rx-$TAG.uf2.sha256")
-          python3 -I tools/release.py notes --tag "$TAG" --ref "$GITHUB_SHA" --sha256 "$sha" > notes.md
+          python3 -I tools/release.py notes --tag "$TAG" --ref "$GITHUB_SHA" --sha256 "$sha" \
+            --released "$RUNNER_TEMP/released.txt" > notes.md
 
       - name: Publish the release
         env:

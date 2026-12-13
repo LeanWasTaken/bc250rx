@@ -258,7 +258,7 @@ class HardwareChecksFromPaths(unittest.TestCase):
         self.assertIn("No hardware check", checks[0])
 
     def test_an_unknown_path_is_treated_as_firmware(self):
-        for path in ("patches/btstack.patch", "CMakeLists.txt", "cmake/x.cmake", "something-new"):
+        for path in ("pico_sdk_import.cmake", "CMakeLists.txt", "cmake/x.cmake", "something-new"):
             checks = release.hardware_checks([c("docs: a")], paths=[path])
             self.assertEqual(len(checks), 2, path)
 
@@ -283,6 +283,36 @@ class HardwareChecksFromPaths(unittest.TestCase):
     def test_the_summary_uses_the_first_release_checks(self):
         text = release.build_summary("v0.1.0", None, [c("feat: a")], ["src/main.cpp"])
         self.assertNotIn("previous release", text.replace("Previous release", ""))
+
+
+class ReauditFixes(unittest.TestCase):
+    def test_version_names_are_limited_to_the_32_bytes_the_firmware_reports(self):
+        ok = "v0.0.1" + "0" * 26
+        self.assertEqual(len(ok), 32)
+        V(ok)
+        with self.assertRaisesRegex(release.ReleaseError, "32"):
+            V(ok + "0")
+
+    def test_an_rc_proposal_is_refused_once_its_final_release_exists(self):
+        release.verify_tag("v0.1.0-rc.1", [], False, "false")
+        with self.assertRaisesRegex(release.ReleaseError, "not higher"):
+            release.verify_tag("v0.1.0-rc.1", ["v0.1.0"], False, "false")
+
+    def test_config_headers_and_patches_map_to_their_area(self):
+        cases = {
+            "src/tusb_config.h": "USB:",
+            "src/btstack_config.h": "Bluetooth:",
+            "patches/btstack-fix.patch": "Bluetooth:",
+            "src/usb/identity_switch.cpp": "Receiver:",
+        }
+        for path, label in cases.items():
+            text = "\n".join(release.hardware_checks([c("chore: unscoped")], paths=[path]))
+            self.assertIn(label, text, path)
+
+    def test_the_summary_names_the_release_artifact_not_the_dev_build(self):
+        text = release.build_summary("v0.2.0", "v0.1.0", [c("fix: a")], ["src/main.cpp"])
+        self.assertIn("bc250rx-release", text)
+        self.assertIn("bc250rx-v0.2.0-release.uf2", text)
 
 
 class Summary(unittest.TestCase):
@@ -445,6 +475,15 @@ class RepoIntegration(unittest.TestCase):
         self.commit("docs: mislabelled")
         self.assertEqual(release.changed_paths(self.repo, "v0.1.0", "HEAD"), ["src/bt/x.cpp"])
         self.assertEqual(release.changed_paths(self.repo, None, "HEAD"), ["a.txt", "src/bt/x.cpp"])
+    def test_a_stale_approval_fails_the_recheck_for_the_same_commit(self):
+        self.commit("feat: one")
+        released = []
+        release.check(self.repo, "v0.1.0-rc.1", "main", "false", ref="HEAD", released=released)
+        release.check(self.repo, "v0.1.0", "main", "false", ref="HEAD", released=released)
+        git(self.repo, "tag", "v0.1.0")  # the final shipped first
+        with self.assertRaises(release.ReleaseError):
+            release.check(self.repo, "v0.1.0-rc.1", "main", "false", ref="HEAD", released=["v0.1.0"])
+
 
 class Cli(unittest.TestCase):
     def run_cli(self, *args, env=None):

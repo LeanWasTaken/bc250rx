@@ -61,6 +61,10 @@ def parse_tag(tag: str) -> Version:
     if not match:
         raise ReleaseError(
             f"{tag!r} is not a release tag: expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N")
+    if len(tag) > 32:
+        # The firmware reports at most 32 bytes over the side channel; a longer
+        # name would be cut and no longer match the published file.
+        raise ReleaseError(f"{tag!r} is longer than the 32 bytes the firmware reports")
     major, minor, patch, rc = match.groups()
     return Version(int(major), int(minor), int(patch), int(rc) if rc else None)
 
@@ -245,13 +249,13 @@ _FIRST_RELEASE_CHECKS = [
 
 # (commit scopes, path prefixes, check)
 _AREA_CHECKS = [
-    (("bt", "ble"), ("src/bt/",),
+    (("bt", "ble"), ("src/bt/", "src/btstack_config.h", "patches/"),
      "Bluetooth: reconnect after a power cycle and after the controller has been idle."),
-    (("usb",), ("src/usb/",),
+    (("usb",), ("src/usb/", "src/tusb_config.h"),
      "USB: the host enumerates the receiver and a game or `evtest` sees input."),
     (("idle",), ("src/core/idle",),
      "Idle shutoff: a short timeout powers the controller off, and it comes back with its PS or Xbox button."),
-    (("receiver",), ("src/core/pairing", "src/core/identity"),
+    (("receiver",), ("src/core/pairing", "src/core/identity", "src/usb/identity"),
      "Receiver: pair a new controller and switch between the two families."),
     (("power",), ("src/core/power",),
      "Power button: a controller press wakes or powers the host as configured."),
@@ -294,8 +298,10 @@ def build_summary(tag: str, base: Optional[str], commits: Sequence[Commit], path
     lines += [f"- {subject} ({commit_hash[:7]})" for commit_hash, subject, _ in commits]
     lines += ["", "### Check on hardware before approving", ""]
     lines += [f"- [ ] {check}" for check in hardware_checks(commits, paths, first_release=base is None)]
-    lines += ["", "Flash the `.uf2` from this run's artifacts, then Approve in the `release` "
-              "environment (Review deployments). Rejecting publishes nothing."]
+    lines += ["", f"Flash `bc250rx-{tag}-release.uf2` from this run's `bc250rx-release` artifact, "
+              "not the developer build, and compare its SHA-256 with the one in the candidate "
+              "summary. Then Approve in the `release` environment (Review deployments); the "
+              "publish step checks it ships that same file. Rejecting publishes nothing."]
     return "\n".join(lines) + "\n"
 
 

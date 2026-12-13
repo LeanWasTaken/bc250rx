@@ -1,22 +1,39 @@
 # bc250rx
 
-> A Raspberry Pi Pico W that turns a wireless Xbox or PlayStation controller
-> into a wired one.
+[![CI](https://github.com/LeanWasTaken/bc250rx/actions/workflows/ci.yml/badge.svg)](https://github.com/LeanWasTaken/bc250rx/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-bc250rx is firmware for the Raspberry Pi Pico W. It connects to your
-controller over Bluetooth and plugs into your computer as the real wired
-controller, so Linux binds its own drivers (`xpad` for Xbox, `hid-playstation`
-for DualSense) and every game sees a native pad. No host-side software, no
-Bluetooth stack on the host, no pairing dialogs.
+Firmware for the Raspberry Pi Pico W that turns a wireless Xbox or PlayStation
+controller into a wired one.
 
-It was built for an AMD BC-250 used as a living-room gaming PC, and can also
-press that machine's power button from the controller.
+The receiver connects to your controller over Bluetooth and plugs into the host
+as the real wired controller. Linux binds its own drivers (`xpad` for Xbox,
+`hid-playstation` for DualSense) and every game sees a native pad: no host-side
+software, no Bluetooth stack on the host and no pairing dialogs. It was built
+for an AMD BC-250 used as a living-room gaming PC, and can also press that
+machine's power button from the controller.
 
-Coming soon: bc250d, the companion daemon for the BC-250 (GPU governor and
-GDDR6 tuning, monitoring, a Decky plugin), will add Xbox trigger rumble and
-native battery through a takeover mode, remapping, deadzones and profiles,
-status and battery in the UI, firmware updates, pairing, forgetting
-controllers and power-on settings. The receiver works fully without it.
+> [!NOTE]
+> The idle shutoff is new and has not been tested on hardware yet; see
+> [Idle shutoff](#idle-shutoff) for what is and is not confirmed.
+
+## Contents
+
+- [Features](#features)
+- [Supported controllers](#supported-controllers)
+- [What you need](#what-you-need)
+- [Getting started](#getting-started)
+- [Using the receiver](#using-the-receiver)
+  ([pairing](#pairing), [switching](#switching-controllers),
+  [status light](#status-light), [status and battery](#status-and-battery),
+  [idle shutoff](#idle-shutoff))
+- [Power button control](#power-button-control)
+- [Building from source](#building-from-source)
+- [Known limitations](#known-limitations)
+- [Roadmap](#roadmap)
+- [Contributing](#contributing)
+- [Acknowledgements](#acknowledgements)
+- [Licence](#licence)
 
 ## Features
 
@@ -27,16 +44,15 @@ controllers and power-on settings. The receiver works fully without it.
   mic LED out.
 - **Xbox rumble.** Main and trigger motors are forwarded when the host sends
   them.
-- **One-button pairing.** Hold BOOTSEL to pair; up to four controllers are
+- **One-button pairing.** Hold BOOTSEL to pair. Up to four controllers are
   remembered and reconnect on their own.
 - **Hand-off between controllers.** Turn on another paired controller and it
-  takes over, switching the USB identity if needed, and the previous controller
-  is switched off.
-- **Idle shutoff.** A DualSense has no auto-off of its own on a PC, so after 15
+  takes over, switching the USB identity if needed. The previous controller is
+  switched off.
+- **Idle shutoff.** A DualSense never switches itself off on a PC, so after 15
   minutes without input (adjustable) the receiver drops its Bluetooth link and
-  the controller is expected to power off. An Xbox controller already turns
-  itself off; the receiver can optionally do it sooner. Not yet tested on
-  hardware; see [Idle shutoff](#idle-shutoff).
+  the controller is expected to power off. Xbox controllers already switch
+  themselves off; the receiver can optionally do it sooner.
 - **No stuck inputs.** When a controller disconnects, the host is first told
   that everything is released, so no button or stick stays held.
 - **Power on from the couch (optional build feature).** Turning on a
@@ -52,7 +68,7 @@ controllers and power-on settings. The receiver works fully without it.
 The DualSense's speaker, headset jack, microphone and HD haptics are not
 carried over Bluetooth by this firmware. Its classic rumble works. Stock `xpad`
 never sends Xbox trigger-motor values, so trigger rumble needs a host program
-that does, such as the upcoming bc250d.
+that does.
 
 ## What you need
 
@@ -64,7 +80,8 @@ that does, such as the upcoming bc250d.
 
 ## Getting started
 
-1. **Build the firmware** as described in [Building from source](#building-from-source).
+1. **Build the firmware** as described in
+   [Building from source](#building-from-source).
 2. **Flash it.** Hold BOOTSEL while plugging the Pico in, then copy
    `bc250_receiver.uf2` to the USB drive that appears (`RPI-RP2` on a Pico W).
 3. **Pair a controller.** Hold BOOTSEL on the running Pico for 3 seconds; the
@@ -104,6 +121,88 @@ that controller after a power cycle.
 | Slow blink (1 Hz) | Waiting for a controller |
 | Fast blink (5 Hz) | Pairing window open |
 
+### Status and battery
+
+A separate USB interface reports the firmware version, the remembered
+controllers, the active controller's battery and the power state, without
+touching input. Query it from the host with:
+
+```sh
+sudo python3 -I tools/side_status.py
+```
+
+The protocol is described in [docs/side-channel.md](docs/side-channel.md).
+
+A DualSense reports its battery to Linux natively through `hid-playstation`.
+An Xbox controller's level is read over Bluetooth and is available through the
+side channel only, because Linux does not read battery from wired Xbox pads.
+
+### Idle shutoff
+
+When a controller has seen no input for a while, the receiver tells it to stop
+any rumble and drops the Bluetooth link; the controller is expected to power
+itself off. The receiver then ignores that controller for 20 seconds so it
+cannot reconnect straight away.
+
+| Controller | Default | Why |
+|---|---|---|
+| DualSense | 15 minutes | It never switches itself off on a PC. 15 minutes is long enough for a pause or cutscene and short enough to save the battery overnight. |
+| Xbox | off (`0`) | The controller powers itself off on its own (reportedly after about 15 minutes; not measured here), so the receiver's setting can only make that shorter. |
+
+Each setting is `0` (off) or `2` to `720` minutes. Change them at runtime:
+
+```sh
+sudo python3 -I tools/side_status.py --idle-ds 30 --idle-xbox 10
+```
+
+or set the build defaults with `-DBC250_IDLE_DS_MIN=` and
+`-DBC250_IDLE_XBOX_MIN=`. A receiver that has never been configured keeps
+following the build defaults. A runtime change is saved to flash about 3
+seconds after the last change once the controller has been quiet for 10
+seconds, or up to 60 seconds later if another save happened just before; never
+while the host is sending rumble or lightbar output continuously.
+
+**What counts as input.** Buttons, Guide or PS, a stick or trigger moving by
+about 8 %, and a finger touching the touchpad. Motion sensors, the battery byte
+and anything the host sends do not count, and holding one input still counts as
+one input.
+
+**Behaviour.**
+
+- A DualSense that reports charging or full is never switched off. An Xbox
+  controller has no charging report, so a charging Xbox is not exempt.
+- A controller that comes back within 60 seconds of an idle shutoff does not
+  start the BC-250 until it is touched, and is not shut off again until then.
+  The receiver remembers only the most recent shutoff.
+
+**Not yet confirmed on hardware.**
+
+- Dropping the link is expected to switch the controller off, but that has to
+  be confirmed for each controller. A controller that does not power off
+  reconnects once the 20 s hold ends and is then treated as a returned pad (see
+  above): no BC-250 wake and no further idle shutoff until it is touched.
+  `idle_drops` in the status output counts expiries, not confirmed power-offs.
+- The 20 s hold and the 60 s return window are guesses that have not been
+  validated, for either controller.
+- Enabling the Xbox shutoff is at your own risk. It drops the link the same
+  way a takeover does, and an earlier test saw one Xbox stay on and reconnect
+  after a drop. The motor-stop write sent just before the drop can be lost, and
+  an idle drop while a battery read is in flight may reset the receiver.
+
+**Limits to expect.**
+
+- Gyro-only play and a trigger held still count as idle, so a long drive
+  holding one trigger can be switched off mid-play.
+- A touchpad drag that keeps one finger down counts as idle, and a worn stick
+  whose jitter exceeds the threshold never idles.
+- A short timeout (2 minutes) can switch a controller off before a BC-250 that
+  it woke has finished booting.
+- A setting changed just before the BC-250 cuts the receiver's power is lost;
+  the status output shows it as saving.
+- The flash write can pause the receiver for a few hundred milliseconds. A
+  controller streaming at that moment can overflow the input queue, which sends
+  the host one neutral (all released) report.
+
 ## Power button control
 
 The receiver can press the BC-250's power button when a controller connects,
@@ -128,82 +227,6 @@ The pins, pulse length and timings are build options (`BC250_POWER_PULSE_PIN`,
 > firmware cannot detect that yet, so it could press the button of a running
 > machine. Always isolate the header with an optocoupler; never wire GP16 to it
 > directly.
-
-## Status and battery
-
-A separate USB interface reports the firmware version, the remembered
-controllers, the active controller's battery and the power state, without
-touching input. Query it from the host with:
-
-```sh
-sudo python3 -I tools/side_status.py
-```
-
-The protocol is described in [docs/side-channel.md](docs/side-channel.md).
-
-A DualSense reports its battery to Linux natively through `hid-playstation`.
-An Xbox controller's level is read over Bluetooth and is available through the
-side channel only, because Linux does not read battery from wired Xbox pads.
-
-## Idle shutoff
-
-When a controller has seen no input for a while, the receiver tells it to stop
-any rumble and drops the Bluetooth link; the controller is expected to power
-itself off. The receiver then ignores that controller for 20 seconds so it
-cannot reconnect straight away.
-
-| Controller | Default | Why |
-|---|---|---|
-| DualSense | 15 minutes | It never switches itself off on a PC. 15 minutes is long enough for a pause or cutscene and short enough to save the battery overnight. |
-| Xbox | off (0) | The controller powers itself off on its own (reportedly after about 15 minutes; not measured here), so the receiver's setting can only make that shorter. |
-
-Each setting is `0` (off) or `2` to `720` minutes. Change them at runtime:
-
-```sh
-sudo python3 -I tools/side_status.py --idle-ds 30 --idle-xbox 10
-```
-
-or set the build defaults with `-DBC250_IDLE_DS_MIN=` and
-`-DBC250_IDLE_XBOX_MIN=`. A runtime change is saved to flash about 3 seconds
-after the last change once the controller has been quiet for 10 seconds, or up
-to 60 seconds later if another save happened just before; never while the host
-is sending rumble or lightbar output continuously. A receiver that has
-never been configured keeps following the build defaults.
-
-What counts as input: buttons, Guide or PS, a stick or trigger moving by about
-8 %, and a finger touching the touchpad. Motion sensors, the battery byte and
-anything the host sends do not count, and holding one input still counts as one
-input.
-
-Things to know:
-
-- Dropping the link is expected to switch the controller off. That has to be
-  confirmed on hardware for each controller. A controller that does not power
-  off reconnects once the 20 s hold ends and is then treated as a returned pad
-  (see below): no BC-250 wake and no further idle shutoff until it is touched.
-  `idle_drops` in the status output counts expiries, not confirmed power-offs.
-- Enabling the Xbox shutoff is at your own risk until it has been validated on
-  hardware: it drops the link the same way a takeover does, and an earlier test
-  saw one Xbox stay on and reconnect after a drop. The motor-stop write sent
-  just before the drop can be lost, and an idle drop while a battery read is in
-  flight may reset the receiver. The 20 s hold and 60 s return window are
-  guesses that have not been validated either, for either controller.
-- A DualSense that reports charging or full is never switched off.
-- An Xbox controller has no charging report, so a charging Xbox is not exempt.
-- A controller that comes back within 60 seconds of an idle shutoff does not
-  start the BC-250 until it is touched, and is not shut off again until then.
-  The receiver remembers only the most recent shutoff.
-- Gyro-only play and a trigger held still count as idle: a long drive holding
-  one trigger can be switched off mid-play.
-- A touchpad drag that keeps one finger down counts as idle, and a worn stick
-  whose jitter exceeds the threshold never idles.
-- A short timeout (2 minutes) can switch a controller off before a BC-250 that
-  it woke has finished booting.
-- A setting changed just before the BC-250 cuts the receiver's power is lost;
-  the status output shows it as saving.
-- The flash write can pause the receiver for a few hundred milliseconds. A
-  controller streaming at that moment can overflow the input queue, which
-  sends the host one neutral (all released) report.
 
 ## Building from source
 
@@ -259,7 +282,7 @@ sudo python3 -I tools/side_status.py --bootsel
 ### Tests
 
 The core logic (report translation, pairing, controller hand-off, USB identity
-switching) has host-side tests:
+switching, idle shutoff) has host-side tests:
 
 ```sh
 cmake -S tests -B build-host && cmake --build build-host
@@ -278,6 +301,15 @@ ctest --test-dir build-host --output-on-failure
   `0x09`, `0x20`); tools that read others, such as factory info, get no reply.
 - Browser gamepad testers do not show the Xbox Share button. Linux reports it
   as `KEY_RECORD`.
+- The idle shutoff has the open items listed under
+  [Idle shutoff](#idle-shutoff).
+
+## Roadmap
+
+A companion daemon for the BC-250, bc250d, is planned. It will add Xbox trigger
+rumble and native battery through a takeover mode, remapping, deadzones and
+profiles, status and battery in the UI, firmware updates, pairing, forgetting
+controllers and power-on settings. The receiver works fully without it.
 
 ## Contributing
 

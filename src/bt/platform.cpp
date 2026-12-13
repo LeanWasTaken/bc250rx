@@ -7,6 +7,7 @@
 
 #include "bc250/config.hpp"
 #include "board/board.hpp"
+#include "core/admission_queue.hpp"
 #include "core/battery.hpp"
 #include "core/battery_poll.hpp"
 #include "core/info_reader_guard.hpp"
@@ -246,26 +247,18 @@ bc250::PairingSlots g_slots;
 bc250::PairingWindow g_window(config::kPairHoldMs, config::kPairWindowMs);
 uint32_t g_counter = 1;
 
-struct PendingAdmission {
-    bc250::BtAddr addr;
-    bool admit;  // false: forget this peer's bond instead
-    bc250::Family family;
-};
-std::array<PendingAdmission, 4> g_pending;
-size_t g_pending_count = 0;
-// Set when a pending entry could not be queued. The next quiet moment deletes
-// every LE bond that is not in the slots, so a dropped admit or forget never
-// leaves a usable but unrecorded bond.
+bc250::AdmissionQueue g_admissions;
+// Set when an entry could not be queued. The next quiet moment deletes every
+// LE bond that is not in the slots, so a dropped admit or forget never leaves a
+// usable but unrecorded bond.
 bool g_sweep_unrecorded = false;
 
-bool queue_pending(const bc250::BtAddr& addr, bool admit, bc250::Family family = bc250::Family::none) {
-    if (g_pending_count < g_pending.size()) {
-        g_pending[g_pending_count++] = PendingAdmission{addr, admit, family};
-        return true;
+// Queues deleting a bond that must not be kept.
+void queue_forget(const bc250::BtAddr& addr) {
+    if (g_admissions.forget(addr) == bc250::AdmissionQueue::Queued::full) {
+        loge("platform: pending admission queue full, will sweep unrecorded bonds\n");
+        g_sweep_unrecorded = true;
     }
-    loge("platform: pending admission queue full, will sweep unrecorded bonds\n");
-    g_sweep_unrecorded = true;
-    return false;
 }
 
 // Bluepad32 queries the Device Information Service after encryption and
@@ -332,16 +325,20 @@ void load_slots() {
     }
 }
 
-void save_slots() {
+// True when the table is stored. Without a TLV instance nothing persists at
+// all (logged at boot), and the table is kept in RAM as before.
+bool save_slots(const bc250::PairingSlots& slots) {
     const btstack_tlv_t* impl = nullptr;
     void* ctx = nullptr;
     if (!tlv(&impl, &ctx)) {
-        return;
+        return true;
     }
-    const std::vector<uint8_t> bytes = g_slots.serialize();
+    const std::vector<uint8_t> bytes = slots.serialize();
     if (impl->store_tag(ctx, kSlotsTag, bytes.data(), static_cast<uint32_t>(bytes.size())) != 0) {
         loge("platform: storing pairing slots failed\n");
+        return false;
     }
+    return true;
 }
 
 // Removes every BTstack record of a peer: LE bond under both identity address
@@ -387,26 +384,22 @@ void sweep_unrecorded_bonds() {
 }
 
 void process_pending() {
-    for (size_t i = 0; i < g_pending_count; ++i) {
-        const PendingAdmission& p = g_pending[i];
-        if (!p.admit) {
-            forget_bond(p.addr);
-            continue;
-        }
-        if (g_slots.contains(p.addr)) {
-            g_slots.touch(p.addr, g_counter++);
-            save_slots();
-            continue;
-        }
-        if (auto evicted = g_slots.admit(p.addr, p.family, g_counter++)) {
-            forget_bond(*evicted);
-        }
-        save_slots();
+    const auto result = g_admissions.process(g_slots, g_counter, save_slots, forget_bond);
+    if (result.admitted) {
         g_window.close();
         logi("platform: slot admitted, %u in use, pairing window closed\n",
              static_cast<unsigned>(g_slots.slots().size()));
     }
-    g_pending_count = 0;
+    for (size_t i = 0; i < result.refused_count; ++i) {
+        // Its slot could not be stored and its bond is gone; do not keep it
+        // connected. The window stays open, so pairing can be retried.
+        loge("platform: new controller not recorded, disconnecting it\n");
+        for (Link& l : g_links) {
+            if (l.dev != nullptr && l.addr == result.refused[i]) {
+                uni_hid_device_disconnect(l.dev);
+            }
+        }
+    }
     // A bond being formed right now is not yet in the slots, so only sweep
     // while no connection is in progress.
     if (g_sweep_unrecorded && std::none_of(g_links.begin(), g_links.end(), [](const Link& l) { return l.dev != nullptr; })) {
@@ -697,26 +690,35 @@ uni_error_t on_device_ready(uni_hid_device_t* d) {
     if (link == nullptr || family == bc250::Family::none) {
         logi("ready: unsupported device rejected\n");
         if (!bonded) {
-            queue_pending(addr, false);
+            queue_forget(addr);
         }
         return UNI_ERROR_IGNORE_DEVICE;
     }
     if (!bonded && !g_window.open(board::now_ms())) {
         // Paired while the window was open but it closed first; drop the bond.
         logi("ready: stranger outside the pairing window rejected\n");
-        queue_pending(addr, false);
+        queue_forget(addr);
         return UNI_ERROR_IGNORE_DEVICE;
     }
     if (family == bc250::Family::dualsense && !link->features.complete()) {
         // hid-playstation cannot probe a USB DualSense without them.
         loge("ready: DualSense feature reports missing, rejected\n");
         if (!bonded) {
-            queue_pending(addr, false);
+            queue_forget(addr);
         }
         return UNI_ERROR_IGNORE_DEVICE;
     }
-    if (!queue_pending(addr, true, family)) {
+    const auto queued = bonded ? g_admissions.touch(addr) : g_admissions.admit(addr, family);
+    if (queued == bc250::AdmissionQueue::Queued::window_taken) {
+        // One new controller per pairing window; another one paired first.
+        logi("ready: another controller already paired in this window, rejected\n");
+        queue_forget(addr);
+        return UNI_ERROR_IGNORE_DEVICE;
+    }
+    if (queued == bc250::AdmissionQueue::Queued::full) {
         // Cannot record the bond, so do not let the controller stay connected.
+        loge("platform: pending admission queue full, will sweep unrecorded bonds\n");
+        g_sweep_unrecorded = true;
         return UNI_ERROR_IGNORE_DEVICE;
     }
     link->family = family;

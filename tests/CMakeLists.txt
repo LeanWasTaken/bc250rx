@@ -86,6 +86,20 @@ target_include_directories(side_protocol_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} 
 target_compile_options(side_protocol_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME side_protocol COMMAND side_protocol_test)
 
+# Frozen bytes of what released firmware stores and what released tools send;
+# a failure means an update would break existing data or tools.
+add_executable(compat_test
+    compat_test.cpp
+    ../src/core/pairing_slots.cpp
+    ../src/core/identity_record.cpp
+    ../src/sony/ds5_features.cpp
+    ../src/core/idle_config.cpp
+    ../src/core/side_protocol.cpp
+)
+target_include_directories(compat_test PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../src)
+target_compile_options(compat_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME compat COMMAND compat_test)
+
 add_executable(battery_test
     battery_test.cpp
     ../src/core/battery.cpp

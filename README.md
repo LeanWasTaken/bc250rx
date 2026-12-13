@@ -93,7 +93,7 @@ Every push to `main` is also built by
 run to download its `.uf2` files, which are kept for 30 days; GitHub asks you to
 sign in for that. The firmware reports its version over the side channel, and
 `tools/side_status.py` prints it. How releases are cut is described in
-[RELEASING.md](RELEASING.md).
+[CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ## Getting started
 

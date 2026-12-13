@@ -2,7 +2,7 @@ name: Release
 
 # Pushing a vMAJOR.MINOR.PATCH tag (or -rc.N) builds and checks the release,
 # then waits for the owner's approval of the `release` environment before it
-# publishes. See RELEASING.md.
+# publishes. See the Releases section of CONTRIBUTING.md.
 on:
   push:
     tags: ['v*']

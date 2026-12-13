@@ -102,7 +102,31 @@ Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.
 
 ## Releases
 
-Maintainers publish releases by pushing a version tag; see
-[RELEASING.md](RELEASING.md) for how versions are chosen and what a breaking
-change is. Mark a breaking commit with `!` after the type or a
-`BREAKING CHANGE:` footer.
+Releases follow [Semantic Versioning](https://semver.org/) and are published on
+the [Releases page](https://github.com/LeanWasTaken/bc250rx/releases); every
+other build is a CI artifact. The rules below are this project's own process,
+built on SemVer and Conventional Commits.
+
+- **Number.** A bug fix is a patch bump and a new feature or setting is a minor
+  bump. A *breaking* change is one that loses stored settings or pairings,
+  breaks an older `side_status.py`, changes the USB identity, or alters what an
+  existing receiver does without the user asking. It bumps the minor number
+  while the version is `0.x` and the major number from `1.0.0`. Mark such a
+  commit with `!` after the type or a `BREAKING CHANGE:` footer.
+- **0.x until hardware validation.** The project stays on `0.x` until the
+  receiver, power manager and configurator are validated on hardware. The
+  release workflow refuses tags of major version 1 or higher unless the
+  repository variable `V1_VALIDATED` is `true`; only the owner sets it.
+- **Cutting one.** The owner pushes a tag: `vX.Y.Z`, or `vX.Y.Z-rc.N` for a
+  pre-release. The Release workflow checks the tag (format, on `main`, higher
+  than every earlier release, a big enough bump for any breaking commit, the
+  `0.x` lock), runs CI, then waits for the owner to approve the `release`
+  environment before it publishes `bc250rx-<tag>.uf2`, its SHA-256 file and
+  notes built from the commit subjects. Rejecting the approval publishes
+  nothing.
+- **Mistakes.** Never move or reuse a released tag; fix forward with a new
+  patch version.
+- **Other builds.** Every push to `main` and every pull request uploads
+  `bc250rx-<version>-release.uf2` and `-dev.uf2` as workflow artifacts for 30
+  days. Between tags the version reads `v0.1.0-14-gabc1234`, and the firmware
+  reports the same string over the side channel.

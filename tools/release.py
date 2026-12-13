@@ -6,7 +6,7 @@
 
 `check` is the gate the release workflow runs before anything is published;
 the V1_VALIDATED environment variable is the owner's switch for tags of major
-version 1 and above (see RELEASING.md). `notes` prints the release notes
+version 1 and above (see CONTRIBUTING.md). `notes` prints the release notes
 (Markdown) built from the Conventional Commit subjects since the previous
 final release. GitHub's own generated notes list merged pull requests, which
 this repository does not use.

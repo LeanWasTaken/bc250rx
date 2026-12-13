@@ -173,6 +173,91 @@ class Notes(unittest.TestCase):
         self.assertNotIn("release candidate", self.notes("v0.2.0"))
 
 
+def c(subject, body=""):
+    return ("a" * 40, subject, body)
+
+
+class NextVersion(unittest.TestCase):
+    def nxt(self, base, commits):
+        result = release.next_version(None if base is None else V(base), commits)
+        return None if result is None else str(result)
+
+    def test_the_first_release_is_0_1_0_whatever_the_commits(self):
+        self.assertEqual(self.nxt(None, [c("docs: readme")]), "v0.1.0")
+        self.assertEqual(self.nxt(None, [c("feat: a"), c("fix: b")]), "v0.1.0")
+
+    def test_nothing_releasable_proposes_nothing(self):
+        self.assertIsNone(self.nxt("v0.1.0", []))
+        self.assertIsNone(self.nxt("v0.1.0", [c("docs: x"), c("chore: y"), c("ci: z"), c("test: t"),
+                                              c("build: b"), c("refactor: r"), c("style stuff")]))
+
+    def test_a_fix_bumps_the_patch(self):
+        self.assertEqual(self.nxt("v0.3.1", [c("fix(bt): x"), c("docs: y")]), "v0.3.2")
+        self.assertEqual(self.nxt("v0.3.1", [c("perf: x")]), "v0.3.2")
+        self.assertEqual(self.nxt("v0.3.1", [c("revert: x")]), "v0.3.2")
+
+    def test_a_feature_bumps_the_minor_and_resets_the_patch(self):
+        self.assertEqual(self.nxt("v0.3.1", [c("fix: a"), c("feat(idle): b")]), "v0.4.0")
+
+    def test_a_breaking_change_bumps_the_minor_on_0x(self):
+        self.assertEqual(self.nxt("v0.3.1", [c("fix!: a")]), "v0.4.0")
+        self.assertEqual(self.nxt("v0.3.1", [c("docs: a", "BREAKING CHANGE: layout")]), "v0.4.0")
+
+    def test_from_1x_a_breaking_change_bumps_the_major(self):
+        self.assertEqual(self.nxt("v1.2.3", [c("feat!: a")]), "v2.0.0")
+        self.assertEqual(self.nxt("v1.2.3", [c("feat: a")]), "v1.3.0")
+        self.assertEqual(self.nxt("v1.2.3", [c("fix: a")]), "v1.2.4")
+
+    def test_a_proposal_always_passes_its_own_check(self):
+        for base, commits in (("v0.3.1", [c("feat!: a")]), ("v0.3.1", [c("fix: a")]), ("v1.2.3", [c("feat!: a")])):
+            tag = self.nxt(base, commits)
+            release.verify_tag(tag, [base], any(release.is_breaking(f"{s}\n\n{b}") for _, s, b in commits), "true")
+
+
+class HardwareChecks(unittest.TestCase):
+    def test_firmware_changes_always_get_the_baseline_checks(self):
+        checks = release.hardware_checks([c("fix: a")])
+        text = "\n".join(checks)
+        self.assertIn("previous release", text)
+        self.assertIn("pairings and settings", text)
+
+    def test_scopes_add_their_own_checks_once(self):
+        checks = release.hardware_checks([c("fix(bt): a"), c("feat(bt): b"), c("fix(usb): c"), c("feat(idle): d")])
+        text = "\n".join(checks)
+        self.assertEqual(text.count("Bluetooth:"), 1)
+        self.assertIn("USB:", text)
+        self.assertIn("Idle shutoff:", text)
+        self.assertNotIn("Power button:", text)
+
+    def test_unknown_scopes_only_get_the_baseline(self):
+        self.assertEqual(release.hardware_checks([c("fix(weird): a")]), release.hardware_checks([c("fix: a")]))
+
+    def test_every_commit_type_that_can_change_the_firmware_gets_the_baseline(self):
+        for kind in ("feat", "fix", "perf", "refactor", "revert", "build"):
+            checks = release.hardware_checks([c(f"{kind}: a")])
+            self.assertEqual(len(checks), 2, kind)
+            self.assertNotIn("No hardware check", checks[0], kind)
+
+    def test_changes_that_cannot_affect_the_firmware_need_no_hardware_check(self):
+        checks = release.hardware_checks([c("docs: a"), c("ci: b"), c("test: c"), c("chore: d")])
+        self.assertEqual(len(checks), 1)
+        self.assertIn("No hardware check", checks[0])
+
+
+class Summary(unittest.TestCase):
+    def test_lists_the_version_the_commits_and_the_checks(self):
+        text = release.build_summary("v0.2.0", "v0.1.0", [c("feat(idle): add shutoff"), c("docs: x")])
+        self.assertIn("v0.2.0", text)
+        self.assertIn("v0.1.0", text)
+        self.assertIn("feat(idle): add shutoff", text)
+        self.assertIn("Idle shutoff:", text)
+        self.assertIn("Approve", text)
+
+    def test_first_release_has_no_previous_version(self):
+        text = release.build_summary("v0.1.0", None, [c("feat: a")])
+        self.assertIn("first release", text)
+
+
 def git(repo, *args):
     env = {
         "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -241,6 +326,37 @@ class RepoIntegration(unittest.TestCase):
         git(self.repo, "tag", "v0.2.0")
         release.check(self.repo, "v0.2.0", "main", "false")
 
+    def test_next_proposes_from_the_last_final_release(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.assertIsNone(release.propose(self.repo, "HEAD"))
+        self.commit("docs: only docs")
+        self.assertIsNone(release.propose(self.repo, "HEAD"))
+        self.commit("fix: a fix")
+        self.assertEqual(release.propose(self.repo, "HEAD")[0], "v0.1.1")
+        self.commit("feat: a feature")
+        tag, base, commits = release.propose(self.repo, "HEAD")
+        self.assertEqual((tag, base, len(commits)), ("v0.2.0", "v0.1.0", 4 - 1))
+
+    def test_a_release_candidate_does_not_count_as_the_base(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("feat: two")
+        git(self.repo, "tag", "v0.2.0-rc.1")
+        self.assertEqual(release.propose(self.repo, "HEAD")[0], "v0.2.0")
+
+    def test_the_first_release_is_proposed_without_any_tag(self):
+        self.commit("docs: start")
+        tag, base, commits = release.propose(self.repo, "HEAD")
+        self.assertEqual((tag, base, len(commits)), ("v0.1.0", None, 1))
+
+    def test_check_accepts_a_ref_for_a_tag_that_does_not_exist_yet(self):
+        self.commit("feat: one")
+        git(self.repo, "tag", "v0.1.0")
+        self.commit("feat!: break")
+        release.check(self.repo, "v0.2.0", "main", "false", ref="HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "breaking"):
+            release.check(self.repo, "v0.1.1", "main", "false", ref="HEAD")
 
 class Cli(unittest.TestCase):
     def run_cli(self, *args, env=None):
@@ -264,6 +380,19 @@ class Cli(unittest.TestCase):
         self.assertIn("feat: hello", result.stdout)
         self.assertIn("cd" * 32, result.stdout)
 
+    def test_next_prints_the_proposed_tag_or_nothing(self):
+        with tempfile.TemporaryDirectory() as repo:
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "feat: hello")
+            git(repo, "tag", "v0.1.0")
+            quiet = self.run_cli("next", "--repo", repo)
+            git(repo, "commit", "-q", "--allow-empty", "-m", "fix: more")
+            result = self.run_cli("next", "--repo", repo)
+            summary = self.run_cli("summary", "--repo", repo, "--tag", "v0.1.1", "--ref", "HEAD")
+        self.assertEqual((quiet.returncode, quiet.stdout), (0, ""))
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "v0.1.1"))
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertIn("fix: more", summary.stdout)
 
 if __name__ == "__main__":
     unittest.main()

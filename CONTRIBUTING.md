@@ -115,17 +115,30 @@ built on SemVer and Conventional Commits.
   commit with `!` after the type or a `BREAKING CHANGE:` footer.
 - **0.x until hardware validation.** The project stays on `0.x` until the
   receiver, power manager and configurator are validated on hardware. The
-  release workflow refuses tags of major version 1 or higher unless the
+  release workflow refuses versions of major 1 or higher unless the
   repository variable `V1_VALIDATED` is `true`; only the owner sets it.
-- **Cutting one.** The owner pushes a tag: `vX.Y.Z`, or `vX.Y.Z-rc.N` for a
-  pre-release. The Release workflow checks the tag (format, on `main`, higher
-  than every earlier release, a big enough bump for any breaking commit, the
-  `0.x` lock), runs CI, then waits for the owner to approve the `release`
-  environment before it publishes `bc250rx-<tag>.uf2`, its SHA-256 file and
-  notes built from the commit subjects. Rejecting the approval publishes
-  nothing.
-- **Mistakes.** Never move or reuse a released tag; fix forward with a new
-  patch version.
+- **Cutting one.** Nobody picks a number or pushes a tag. Every push to `main`
+  that holds a feature, a fix or a breaking change makes the Release workflow
+  propose the next version from the commit types (a fix is a patch bump, a
+  feature or breaking change is a minor bump on `0.x`), check it (higher than
+  every earlier release, a big enough bump for any breaking commit, the `0.x`
+  lock), build and test that commit, and list the commits and the hardware
+  checks they call for in the run summary. The proposal then waits for the
+  owner to approve the `release` environment; only then is the release created,
+  with `bc250rx-<tag>.uf2`, its SHA-256 file and notes built from the commit
+  subjects. Rejecting the approval publishes nothing, and a newer proposal
+  retires an older one that is still waiting. A pre-release is made with the
+  workflow's *Run workflow* button and a version such as `v0.2.0-rc.1`.
+- **Approving.** The click means the build from that run was flashed and the
+  listed hardware checks passed. The firmware reports exactly the released
+  version over the side channel.
+- **Compatibility is tested.** `tests/compat_test.cpp` holds the bytes a
+  released firmware stored and the requests a released tool sends. If it fails,
+  the change is breaking: add a migration so the old bytes still read, or mark
+  the commit breaking and add the new layout as a further fixture. Never edit an
+  existing fixture to make it pass.
+- **Mistakes.** A released version is never reused or changed; fix forward with
+  a new patch version.
 - **Other builds.** Every push to `main` and every pull request uploads
   `bc250rx-<version>-release.uf2` and `-dev.uf2` as workflow artifacts for 30
   days. Between tags the version reads `v0.1.0-14-gabc1234`, and the firmware

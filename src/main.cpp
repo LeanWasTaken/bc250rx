@@ -426,6 +426,10 @@ void on_gip_out(std::span<const uint8_t> packet) {
 // TinyUSB is serviced from the BTstack run loop so USB and Bluetooth callbacks
 // share one execution context. That context is the async context's
 // low-priority interrupt, not thread mode.
+#if BC250_DEV_LOG
+void log_drain();
+#endif
+
 void usb_poll(btstack_timer_source_t* timer) {
     const uint32_t now = board::now_ms();
     // The supervisor stamps reports and sessions with this poll's time, so the
@@ -433,6 +437,9 @@ void usb_poll(btstack_timer_source_t* timer) {
     g_supervisor.advance(now);
     watchdog_update();
     bc250::usb::usb_task();
+#if BC250_DEV_LOG
+    log_drain();
+#endif
     drain_bt_events(now);
     g_supervisor.tick(now);
     if (g_idle_store && g_idle_store->should_write(now, g_supervisor.quiet(now))) {
@@ -480,23 +487,56 @@ void crash_log_boot() {
     std::fill(std::begin(g_crash_log.buf), std::end(g_crash_log.buf), '\0');
 }
 
-// Never blocks: output is dropped when no host is listening or the FIFO is full.
+// Log output waiting for the serial port. A controller connecting logs
+// several KiB within milliseconds, and an identity switch keeps USB down until
+// the host reopens the port; both outran the 512-byte TinyUSB FIFO and lost
+// exactly the lines around a takeover. Output waits here and log_drain() sends
+// it as the FIFO frees. Never blocks: when the queue is full, new output is
+// counted and reported rather than overwriting what is queued.
+struct LogQueue {
+    static constexpr uint32_t kSize = 32 * 1024;
+    std::array<char, kSize> buf;
+    uint32_t head = 0;  // free-running; index with % kSize
+    uint32_t tail = 0;
+    uint32_t dropped = 0;  // bytes refused since the last report
+};
+LogQueue g_log_queue;
+
 void cdc_out_chars(const char* buf, int len) {
+    const uint32_t irq = save_and_disable_interrupts();
     for (int i = 0; i < len; ++i) {
         g_crash_log.buf[g_crash_log.head] = buf[i];
         g_crash_log.head = (g_crash_log.head + 1) % sizeof(g_crash_log.buf);
+        if (g_log_queue.head - g_log_queue.tail < LogQueue::kSize) {
+            g_log_queue.buf[g_log_queue.head++ % LogQueue::kSize] = buf[i];
+        } else {
+            ++g_log_queue.dropped;
+        }
     }
+    restore_interrupts(irq);
+}
+
+// Sends queued log output while the port is open and has room.
+void log_drain() {
     bc250::usb::UsbSendGuard guard;
     if (!guard.clear() || !tud_cdc_connected()) {
         return;
     }
-    int offset = 0;
-    while (offset < len) {
-        const uint32_t written = tud_cdc_write(buf + offset, static_cast<uint32_t>(len - offset));
+    if (g_log_queue.dropped != 0 && tud_cdc_write_available() >= 48) {
+        char note[48];
+        const int n = std::snprintf(note, sizeof(note), "\r\n[log: %lu bytes dropped]\r\n",
+                                    static_cast<unsigned long>(g_log_queue.dropped));
+        tud_cdc_write(note, static_cast<uint32_t>(n));
+        g_log_queue.dropped = 0;
+    }
+    while (g_log_queue.tail != g_log_queue.head) {
+        const uint32_t start = g_log_queue.tail % LogQueue::kSize;
+        const uint32_t contiguous = std::min(g_log_queue.head - g_log_queue.tail, LogQueue::kSize - start);
+        const uint32_t written = tud_cdc_write(&g_log_queue.buf[start], contiguous);
         if (written == 0) {
             break;
         }
-        offset += static_cast<int>(written);
+        g_log_queue.tail += written;
     }
     tud_cdc_write_flush();
 }

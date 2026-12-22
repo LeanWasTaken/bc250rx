@@ -1,8 +1,5 @@
-// The USB identity the receiver presents, kept in flash so it comes up as the
-// last active controller's own device after a power cycle. A DualSense
-// identity needs that controller's feature reports, because hid-playstation
-// reads them as soon as the device enumerates, before any controller connects.
-// Pure data and rules; no flash access here.
+// Live controller identity and DualSense calibration. The legacy flash
+// format remains readable, but USB always starts in management mode.
 #pragma once
 
 #include <cstdint>

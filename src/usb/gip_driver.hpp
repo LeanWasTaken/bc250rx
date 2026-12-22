@@ -62,7 +62,10 @@ private:
     uint32_t irq_;
 };
 
-// Vendor side channel (interface 1, bulk 0x05 OUT / 0x85 IN). One call to
+// A queued neutral report or management reply may still be on the wire.
+bool transfers_drained();
+
+// Vendor side channel (interface 0 while idle, 1 with a gamepad, bulk 0x05 OUT / 0x85 IN). One call to
 // side_send queues one chunk of at most 64 bytes; false if it does not fit.
 bool side_send(std::span<const uint8_t> data);
 void side_set_rx_handler(void (*handler)(std::span<const uint8_t>));

@@ -9,7 +9,7 @@
 
 namespace {
 
-bc250::Family g_presented = bc250::Family::xbox_series;
+bc250::Family g_presented = bc250::Family::none;
 
 }  // namespace
 

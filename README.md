@@ -128,8 +128,15 @@ the receiver briefly unplugs from USB and comes back as that controller, so a
 running game sees the pad reconnect. A controller that was handed off this way
 cannot reconnect for 60 seconds, so it cannot grab control straight back.
 
-The receiver remembers which controller it presented last and comes back as
-that controller after a power cycle.
+At boot and whenever no controller is connected, the receiver exposes only
+its management interface (plus the serial log on developer builds). Linux
+sees no gamepad until a controller is ready. Disconnecting the controller or
+letting idle shutoff turn it off removes the gamepad again.
+
+Each change of USB identity briefly interrupts management access. The status
+tool looks for the same receiver by serial number when it comes back. Games
+that only detect controllers at startup may need the controller connected
+before launch.
 
 ### Status light
 
@@ -312,7 +319,7 @@ ctest --test-dir build-host --output-on-failure
 - Only the controllers in the table are supported. DualSense Edge, DualShock 4
   and other Xbox models are not.
 - Turning an Xbox controller off is noticed when its Bluetooth link times out,
-  so the host sees it go neutral about 5 seconds later.
+  so the gamepad disappears from the host about 5 seconds later.
 - A controller that changes its Bluetooth address (a resolvable private
   address) can only reconnect while the pairing window is open.
 - The firmware forwards the DualSense feature reports Linux needs (`0x05`,

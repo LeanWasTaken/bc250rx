@@ -75,12 +75,12 @@ bc250::Supervisor g_supervisor{bc250::Supervisor::Io{
     [](uint32_t session, uint32_t hold_ms) { bt::disconnect(session, hold_ms); },
 }};
 
-// The presented USB identity and the record of it kept in flash (BTstack's
-// TLV store, the one that holds the bonds). Loaded before USB starts, written
-// when it changes; see core/identity_record.hpp.
-constexpr uint32_t kIdentityTag = (uint32_t{'B'} << 24) | (uint32_t{'C'} << 16) | (uint32_t{'I'} << 8) | uint32_t{'D'};
+// Only the live controller supplies calibration. A saved identity would
+// advertise a gamepad even when nothing has connected since power-on.
 bc250::IdentityRecord g_record;
-bc250::usb::IdentitySwitch g_switch{bc250::Family::xbox_series};
+bc250::usb::IdentitySwitch g_switch;
+bc250::BootselTimer g_bootsel;
+size_t g_side_reply_len = 0;
 // Between the switch's disconnect and the host configuring the new identity,
 // no controller interface counts as mounted.
 bool g_usb_detached = false;
@@ -91,37 +91,13 @@ constexpr uint32_t kWatchdogMs = 3000;
 // main thread applies it (see apply_usb_state).
 volatile bool g_usb_want_up = true;
 
-const btstack_tlv_t* identity_tlv(void** ctx) {
+const btstack_tlv_t* idle_tlv(void** ctx) {
     const btstack_tlv_t* impl = nullptr;
     btstack_tlv_get_instance(&impl, ctx);
     return impl;
 }
 
-void load_identity() {
-    void* ctx = nullptr;
-    const btstack_tlv_t* tlv = identity_tlv(&ctx);
-    if (tlv == nullptr) {
-        return;
-    }
-    std::array<uint8_t, 8 + bc250::sony::Ds5Features::kTotalLen> buf{};
-    const int n = tlv->get_tag(ctx, kIdentityTag, buf.data(), buf.size());
-    g_record = bc250::IdentityRecord::load(std::span<const uint8_t>(buf.data(), n > 0 ? static_cast<size_t>(n) : 0));
-}
-
-void save_identity() {
-    void* ctx = nullptr;
-    const btstack_tlv_t* tlv = identity_tlv(&ctx);
-    if (tlv == nullptr) {
-        return;
-    }
-    const std::vector<uint8_t> bytes = g_record.serialize();
-    if (tlv->store_tag(ctx, kIdentityTag, bytes.data(), static_cast<uint32_t>(bytes.size())) != 0) {
-        std::printf("identity: storing the USB identity failed\n");
-    }
-}
-
-// Idle shutoff settings, in their own TLV record so a change never rewrites
-// the identity or the bonds. Boot loads and never writes: only a SET_IDLE
+// Idle shutoff settings have their own TLV record. Only a SET_IDLE
 // marks the store dirty, so an unconfigured receiver keeps following the
 // build defaults.
 constexpr uint32_t kIdleTag = (uint32_t{'B'} << 24) | (uint32_t{'C'} << 16) | (uint32_t{'I'} << 8) | uint32_t{'L'};
@@ -132,7 +108,7 @@ std::optional<bc250::IdleStore> g_idle_store;
 
 void load_idle() {
     void* ctx = nullptr;
-    const btstack_tlv_t* tlv = identity_tlv(&ctx);
+    const btstack_tlv_t* tlv = idle_tlv(&ctx);
     std::optional<bc250::IdleConfig> stored;
     if (tlv != nullptr) {
         // Larger than the record so a longer, corrupt one is not truncated into
@@ -152,7 +128,7 @@ void load_idle() {
 
 bool save_idle() {
     void* ctx = nullptr;
-    const btstack_tlv_t* tlv = identity_tlv(&ctx);
+    const btstack_tlv_t* tlv = idle_tlv(&ctx);
     if (tlv == nullptr) {
         return false;
     }
@@ -178,34 +154,21 @@ std::span<const uint8_t> feature_report(uint8_t report_id) {
     return g_record.features.get(report_id);
 }
 
-// A controller became active: keep or change the presented identity, and
-// remember it (with a DualSense's feature reports) for the next boot.
-void present_for(const bt::Event& e) {
+// A different DualSense needs a fresh probe even on a direct takeover:
+// hid-playstation reads calibration only when the device enumerates.
+bool present_for(const bt::Event& e, uint32_t now) {
     const bool change = bc250::needs_switch(g_record, e.family, e.addr);
-    bc250::IdentityRecord next = g_record;
     if (e.family == bc250::Family::dualsense) {
-        const bc250::sony::Ds5Features* features = bt::ds5_features(e.session);
+        const auto* features = bt::ds5_features(e.session);
         if (features == nullptr || !features->complete()) {
-            return;  // the link went away; nothing to present
+            return false;  // the link went away before the event was consumed
         }
-        next.family = e.family;
-        next.addr = e.addr;
-        next.features = *features;  // refreshed even when unchanged in use
-    } else if (change) {
-        next = bc250::IdentityRecord{};
-        next.family = e.family;
-        next.addr = e.addr;
+        g_record.features = *features;
     }
-    if (next == g_record) {
-        return;
-    }
-    g_record = next;
-    save_identity();
-    if (change) {
-        std::printf("identity: switching to family %u\n", static_cast<unsigned>(e.family));
-        // A different DualSense is the same family; force the re-probe.
-        g_switch.request(e.family, board::now_ms(), true);
-    }
+    g_record.family = e.family;
+    g_record.addr = e.addr;
+    g_switch.request(e.family, now, change && e.family == g_switch.presented());
+    return true;
 }
 
 // The switch leaves the bus with tud_deinit, not tud_disconnect. Dropping the
@@ -216,9 +179,19 @@ void present_for(const bt::Event& e) {
 // and panics "ep 00 was already available". tud_deinit masks the
 // interrupt first and discards the queue; tud_init starts from clean state.
 void identity_poll(uint32_t now) {
+    if (g_bootsel.pending()) {
+        return;  // leave the bootloader acknowledgement time to reach the host
+    }
+    // Both a Bluetooth disconnect and local idle shutoff end the session.
+    if (!g_supervisor.connected()) {
+        g_switch.request(bc250::Family::none, now);
+    }
     const bool down = !g_usb_want_up && !tud_inited();
-    switch (g_switch.poll(now, g_supervisor.drained(), down)) {
+    const bool drained = g_switch.switching() && g_supervisor.drained() && g_side_reply_len == 0 &&
+                         bc250::usb::transfers_drained();
+    switch (g_switch.poll(now, drained, down)) {
         case bc250::usb::IdentitySwitch::Action::disconnect:
+            g_side_reply_len = 0;  // a reply belongs to the old USB connection
             g_usb_detached = true;
             g_configured = false;
             g_supervisor.on_usb_mounted(false);
@@ -311,7 +284,6 @@ void power_poll(uint32_t now) {
 // request that arrives while one is pending replaces it (the host polls, so
 // the latest answer is the useful one).
 std::array<uint8_t, bc250::side::kMaxFrame> g_side_reply{};
-size_t g_side_reply_len = 0;
 
 bc250::side::IdleStatus idle_status() {
     return bc250::side::make_idle_status(g_supervisor.idle_config(), bc250::kSupported,
@@ -360,8 +332,6 @@ void side_flush() {
     }
 }
 
-bc250::BootselTimer g_bootsel;
-
 void bootsel_poll(uint32_t now) {
     if (g_bootsel.due(now, g_side_reply_len == 0)) {
         reset_usb_boot(0, 0);
@@ -391,8 +361,9 @@ void drain_bt_events(uint32_t now) {
     while (bt::pop_event(e)) {
         switch (e.type) {
             case bt::EventType::ready:
-                g_supervisor.on_ready(e.session, e.family, e.addr, now);
-                present_for(e);
+                if (present_for(e, now)) {
+                    g_supervisor.on_ready(e.session, e.family, e.addr, now);
+                }
                 break;
             case bt::EventType::report:
                 g_supervisor.on_bt_report(e.session, e.report());
@@ -409,6 +380,10 @@ void drain_bt_events(uint32_t now) {
                 break;
             case bt::EventType::disconnected:
                 g_supervisor.on_disconnected(e.session);
+                // A new ready event can follow in this same batch.
+                if (!g_supervisor.connected()) {
+                    g_switch.request(bc250::Family::none, now);
+                }
                 break;
             case bt::EventType::connected:
                 break;  // identity not yet checked; `ready` starts the session
@@ -445,8 +420,8 @@ void usb_poll(btstack_timer_source_t* timer) {
     if (g_idle_store && g_idle_store->should_write(now, g_supervisor.quiet(now))) {
         g_idle_store->wrote(save_idle(), now);
     }
+    power_poll(now);  // sample host activity before a deliberate USB detach
     identity_poll(now);
-    power_poll(now);
     bc250::usb::gip_poll(now);
     side_flush();
     bootsel_poll(now);
@@ -607,8 +582,7 @@ void apply_usb_state(async_context_t* ctx) {
     if (g_usb_want_up && !tud_inited()) {
         if (!tud_init(BOARD_TUD_RHPORT)) {
             // A retry would claim another spin lock (osal queue create) and
-            // usb_poll keeps feeding the watchdog, so restart instead. The new
-            // identity is already in flash, so the restart presents it.
+            // usb_poll keeps feeding the watchdog, so restart instead.
             watchdog_reboot(0, 0, 0);
             for (;;) {
             }
@@ -651,16 +625,13 @@ int main() {
         }
     });
 
-    // CYW43 init brings up BTstack's flash store, which holds the identity
-    // to enumerate as, so USB starts after it.
+    // CYW43 initialises the flash store used by the idle settings.
     if (!board::init()) {
         std::printf("board init failed (CYW43)\n");
         return 1;
     }
-    load_identity();
     load_idle();
-    g_switch = bc250::usb::IdentitySwitch{g_record.family};
-    bc250::usb::set_presented(g_record.family);
+    bc250::usb::set_presented(g_switch.presented());
     if (!tud_init(BOARD_TUD_RHPORT)) {
 #if BC250_DEV_LOG
         // A dev board without USB can only be recovered by hand; drop back
@@ -685,7 +656,7 @@ int main() {
     btstack_run_loop_add_timer(&g_status_timer);
 #endif
 
-    // A stalled run loop reboots into the remembered identity instead of
+    // A stalled run loop reboots into management mode instead of
     // hanging until replugged. TinyUSB's RP2040 port can still panic when a
     // host-side bus reset races its class drivers (see BusResetFence). The
     // longest normal stall is a TLV flash sector write (~400 ms); 3 s leaves

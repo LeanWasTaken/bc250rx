@@ -51,10 +51,32 @@ TEST(request_while_detached_changes_the_target) {
     CHECK(s.presented() == Family::dualsense);
 }
 
-TEST(none_is_never_a_target) {
-    IdentitySwitch s(Family::dualsense);
-    s.request(Family::none, 0);
-    CHECK(!s.switching());
+TEST(management_only_between_controller_sessions) {
+    for (Family family : {Family::xbox_series, Family::dualsense}) {
+        IdentitySwitch s;
+        CHECK(s.presented() == Family::none);
+        CHECK(s.poll(0, true) == Action::none);
+        s.request(family, 10);
+        CHECK(s.poll(10, true) == Action::disconnect);
+        CHECK(s.poll(210, true) == Action::connect);
+        CHECK(s.presented() == family);
+        s.request(Family::none, 300);
+        CHECK(s.poll(300, false) == Action::none);
+        s.request(Family::none, 350);
+        CHECK(s.poll(400, false) == Action::disconnect);
+        CHECK(s.poll(600, true) == Action::connect);
+        CHECK(s.presented() == Family::none);
+        CHECK(!s.switching());
+    }
+}
+
+TEST(link_lost_during_detach_returns_to_management_only) {
+    IdentitySwitch s(Family::none);
+    s.request(Family::dualsense, 0);
+    CHECK(s.poll(0, true) == Action::disconnect);
+    s.request(Family::none, 10);
+    CHECK(s.poll(IdentitySwitch::kDetachMs, true) == Action::connect);
+    CHECK(s.presented() == Family::none);
 }
 
 TEST(timing_survives_millisecond_wrap) {
@@ -123,4 +145,14 @@ TEST(connect_waits_until_the_usb_stack_is_down) {
     CHECK(s.presented() == Family::xbox_series);
     CHECK(s.poll(IdentitySwitch::kDetachMs + 60, true, true) == Action::connect);
     CHECK(s.presented() == Family::dualsense);
+}
+
+TEST(reconnect_during_neutral_drain_still_removes_the_old_gamepad) {
+    IdentitySwitch s(Family::xbox_series);
+    s.request(Family::none, 0);
+    CHECK(s.poll(1, false) == Action::none);
+    s.request(Family::xbox_series, 2);
+    CHECK(s.poll(3, true) == Action::disconnect);
+    CHECK(s.poll(3 + IdentitySwitch::kDetachMs, true) == Action::connect);
+    CHECK(s.presented() == Family::xbox_series);
 }

@@ -6,8 +6,8 @@
 // stay detached for kDetachMs so the host notices the removal, then present
 // the new identity and connect. A request made while detached replaces the
 // target; one that returns to the presented identity before the disconnect
-// cancels the switch. A forced request re-enumerates even into the same
-// family (another DualSense, whose calibration the host reads only at probe).
+// cancels the switch unless the controller disconnected. A forced request
+// re-enumerates even into the same family for a new DualSense calibration.
 #pragma once
 
 #include <cstdint>
@@ -23,7 +23,8 @@ public:
 
     enum class Action : uint8_t { none, disconnect, connect };
 
-    explicit IdentitySwitch(Family presented) : presented_(presented), target_(presented) {}
+    // Family::none exposes the management interface without a gamepad.
+    explicit IdentitySwitch(Family presented = Family::none) : presented_(presented), target_(presented) {}
 
     // The identity the descriptors describe. Changes only on Action::connect.
     Family presented() const { return presented_; }

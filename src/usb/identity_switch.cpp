@@ -3,9 +3,8 @@
 namespace bc250::usb {
 
 void IdentitySwitch::request(Family family, uint32_t now_ms, bool force) {
-    if (family == Family::none) {
-        return;
-    }
+    // A reconnect during the neutral drain still ends the old USB session.
+    force = force || (family == Family::none && presented_ != Family::none);
     target_ = family;
     switch (state_) {
         case State::idle:

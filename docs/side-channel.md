@@ -1,16 +1,15 @@
 # Side channel protocol v1
 
-A status channel next to the Xbox GIP interface. Its commands reboot the
+A management channel available with or without a controller. Its commands reboot the
 receiver into the USB bootloader for flashing and set the idle shutoff
 minutes. It carries no input, no
 rumble and no secrets: pairing keys never leave the receiver.
 
 ## Transport
 
-- USB interface 1, class/subclass/protocol `ff/00/00` (vendor), always present
-  in every build and every identity: next to the GIP interface on the Xbox
-  Series identity (VID `045e`, PID `0b12`), next to the HID interface on the
-  DualSense identity (VID `054c`, PID `0ce6`).
+- The vendor interface (class/subclass/protocol `ff/00/00`) is interface 0
+  while idle (development VID/PID `cafe:bc25`). It is interface 1 alongside
+  Xbox Series GIP (`045e:0b12`) or DualSense HID (`054c:0ce6`).
 - Bulk OUT endpoint `0x05` (host to receiver), bulk IN endpoint `0x85`
   (receiver to host), 64-byte packets.
 - One frame is exactly one bulk packet. Frames are never split or combined.
@@ -22,11 +21,12 @@ rumble and no secrets: pairing keys never leave the receiver.
   delivered, so a host may receive replies to superseded requests. Hosts must
   match replies by type and should keep one request in flight.
 
-The host finds the receiver by either VID/PID plus an interface `ff/00/00`
-(the real controllers share the VID/PIDs but have no such interface). The
-identity changes when another controller family becomes active, so the
-device can disappear and return under the other VID/PID.
-Claim interface 1 only; do not detach the driver from interface 0.
+Match both the VID/PID and the vendor interface. Claim only that interface
+so the gamepad driver keeps its own. The receiver briefly disconnects from
+USB when the gamepad appears, disappears or changes identity. Reopen the
+device using the same board serial number and check the new interface number.
+The status tool retries discovery for up to two seconds on disconnect. It
+does not replay a settings change or bootloader request after a lost reply.
 
 ## Frame
 

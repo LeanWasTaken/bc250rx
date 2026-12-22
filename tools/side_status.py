@@ -6,20 +6,20 @@ With --bootsel it instead reboots the receiver into the USB bootloader.
 With --idle-xbox MIN and/or --idle-ds MIN it sets the idle shutoff minutes
 (0 = off, else 2..720) and prints the result; the settings are saved to flash
 about 10 seconds after the pad has gone quiet (longer if it keeps streaming output).
-Standard library only. Claims vendor interface 1 and leaves the GIP
-interface 0 (and xpad) alone.
+Standard library only. Claims only the vendor interface, numbered 0
+while idle and 1 beside a gamepad.
 """
 import argparse
 import ctypes
+import errno
 import fcntl
 import os
 import struct
 import sys
 import time
 
-# USB identities the receiver presents: Xbox Series (GIP) and DualSense.
-IDENTITIES = {(0x045E, 0x0B12), (0x054C, 0x0CE6)}
-IFACE = 1
+# Side-channel interface number by USB identity.
+IDENTITIES = {("cafe", "bc25"): 0, ("045e", "0b12"): 1, ("054c", "0ce6"): 1}
 EP_OUT, EP_IN = 0x05, 0x85
 TIMEOUT_MS = 1000
 
@@ -50,23 +50,24 @@ def read_attr(path):
         return None
 
 
-def find_device():
-    """Return /dev/bus/usb path of the receiver: one of IDENTITIES with an ff/00/00 interface."""
-    base = "/sys/bus/usb/devices"
+def find_device(serial=None, base="/sys/bus/usb/devices"):
+    """Match the vendor interface and, on reconnect, the same Pico."""
     for name in sorted(os.listdir(base)):
         dev = os.path.join(base, name)
-        ids = (read_attr(dev + "/idVendor"), read_attr(dev + "/idProduct"))
-        if ids not in {("%04x" % v, "%04x" % p) for v, p in IDENTITIES}:
+        iface = IDENTITIES.get((read_attr(dev + "/idVendor"), read_attr(dev + "/idProduct")))
+        if iface is None:
             continue
-        for entry in os.listdir(dev):
-            if not entry.startswith(name + ":"):
-                continue
-            ifdir = os.path.join(dev, entry)
-            if (read_attr(ifdir + "/bInterfaceClass"), read_attr(ifdir + "/bInterfaceSubClass"),
-                    read_attr(ifdir + "/bInterfaceProtocol")) == ("ff", "00", "00"):
-                bus, num = int(read_attr(dev + "/busnum")), int(read_attr(dev + "/devnum"))
-                return "/dev/bus/usb/%03d/%03d" % (bus, num), name
-    return None, None
+        board = read_attr(dev + "/serial")
+        if not board or (serial is not None and board != serial):
+            continue
+        ifdir = os.path.join(dev, "%s:1.%d" % (name, iface))
+        if (read_attr(ifdir + "/bInterfaceClass"), read_attr(ifdir + "/bInterfaceSubClass"),
+                read_attr(ifdir + "/bInterfaceProtocol")) != ("ff", "00", "00"):
+            continue
+        bus, num = read_attr(dev + "/busnum"), read_attr(dev + "/devnum")
+        if bus and num:  # sysfs entries disappear during re-enumeration
+            return "/dev/bus/usb/%03d/%03d" % (int(bus), int(num)), name, iface, board
+    return None
 
 
 def bulk(fd, ep, data=None, length=0):
@@ -168,14 +169,31 @@ def wait_for_bootloader(timeout_s=5.0):
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    path, name = find_device()
-    if path is None:
-        print("no receiver found (045e:0b12 or 054c:0ce6 with an ff/00/00 interface)", file=sys.stderr)
-        return 1
+    serial = None
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        device = find_device(serial)
+        if device:
+            path, name, iface, serial = device
+            try:
+                return query(args, path, name, iface)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENODEV, errno.ESHUTDOWN):
+                    raise
+                # A lost reply does not tell us whether the receiver applied a command.
+                if args.bootsel or args.idle_xbox is not None or args.idle_ds is not None:
+                    print("receiver disconnected; check its state before retrying", file=sys.stderr)
+                    return 1
+        time.sleep(0.1)
+    print("no receiver found with a management interface", file=sys.stderr)
+    return 1
+
+
+def query(args, path, name, iface):
     print("device %s (%s)" % (name, path))
     fd = os.open(path, os.O_RDWR)
     try:
-        fcntl.ioctl(fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", IFACE))
+        fcntl.ioctl(fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", iface))
         try:
             t, p = request(fd, 0x01)
             if t != 0x81 or len(p) < 5:
@@ -236,7 +254,7 @@ def main(argv=None):
                 print(idle_text(idle))
         finally:
             try:
-                fcntl.ioctl(fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", IFACE))
+                fcntl.ioctl(fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", iface))
             except OSError:
                 pass  # already gone after --bootsel
     finally:

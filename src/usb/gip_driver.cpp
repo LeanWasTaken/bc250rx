@@ -148,6 +148,13 @@ void gip_poll(uint32_t now_ms) {
     }
 }
 
+bool transfers_drained() {
+    if (!usb_online() || !tud_mounted()) {
+        return true;
+    }
+    return !usbd_edpt_busy(0, kEpSideIn) && !usbd_edpt_busy(0, kEpGipIn) && !usbd_edpt_busy(0, kEpHidIn);
+}
+
 bool host_active() { return usb_online() && tud_mounted() && !tud_suspended(); }
 
 void set_usb_online(bool online) { g_online = online; }

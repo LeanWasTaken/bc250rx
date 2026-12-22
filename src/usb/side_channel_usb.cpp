@@ -1,4 +1,4 @@
-// Vendor side channel on interface 1, served by TinyUSB's vendor class.
+// TinyUSB vendor instance zero serves the side channel in every USB layout.
 #include <algorithm>
 #include <array>
 

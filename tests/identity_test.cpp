@@ -155,10 +155,41 @@ TEST(dev_device_descriptor_allows_cdc) {
           std::memcmp(id.device.data(), expected, sizeof(expected)) == 0);
 }
 
-TEST(no_family_has_no_descriptors) {
-    const Identity id = identity_for(Family::none);
-    CHECK(id.device.empty());
-    CHECK(id.config.empty());
+TEST(idle_has_only_management_and_optional_log) {
+    for (bool cdc : {false, true}) {
+        const Identity id = identity_for(Family::none, cdc);
+        CHECK_EQ(id.device.size(), 18u);
+        if (id.device.size() == 18) {
+            CHECK_EQ(id.device[4], cdc ? 0xef : 0);
+            CHECK_EQ(id.device[8] | (id.device[9] << 8), 0xcafe);
+            CHECK_EQ(id.device[10] | (id.device[11] << 8), 0xbc25);
+            CHECK_EQ(id.device[16], kStrSerial);
+        }
+        CHECK(id.hid_report.empty());
+        CHECK_EQ(id.cdc_name != nullptr, cdc);
+        const ParsedConfig c = parse(id.config);
+        CHECK(c.well_formed);
+        CHECK_EQ(c.total_length, id.config.size());
+        CHECK_EQ(c.num_interfaces, cdc ? 3 : 1);
+        CHECK_EQ(c.interfaces.size(), c.num_interfaces);
+        const Interface* side = find_interface(c, 0);
+        CHECK(side && side->cls == 0xff && side->sub == 0 && side->proto == 0);
+        CHECK(side && side->endpoints.size() == 2);
+        if (side && side->endpoints.size() == 2) {
+            CHECK_EQ(side->endpoints[0].address, 0x05);
+            CHECK_EQ(side->endpoints[1].address, 0x85);
+            for (const Endpoint& ep : side->endpoints) {
+                CHECK_EQ(ep.attributes, 0x02);
+                CHECK_EQ(ep.max_packet, 64);
+            }
+        }
+        if (cdc) {
+            const Interface* comm = find_interface(c, 1);
+            const Interface* data = find_interface(c, 2);
+            CHECK(comm && comm->cls == 0x02 && comm->sub == 0x02);
+            CHECK(data && data->cls == 0x0a && data->endpoints.size() == 2);
+        }
+    }
 }
 
 TEST(endpoint_addresses_are_unique) {

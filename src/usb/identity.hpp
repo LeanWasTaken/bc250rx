@@ -46,8 +46,8 @@ struct Identity {
     std::span<const uint8_t> hid_report;  // HID report descriptor; empty without HID
 };
 
-// `with_cdc` appends the CDC-ACM log interface after the controller and
-// side-channel interfaces so the controller interface stays at number 0.
+// Family::none exposes just the side channel. The optional CDC log always
+// follows the side channel, leaving interface zero for a connected pad.
 Identity identity_for(Family family, bool with_cdc);
 
 // The identity the TinyUSB descriptor callbacks serve. Firmware only
